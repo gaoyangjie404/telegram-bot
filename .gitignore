@@ -1,0 +1,6 @@
+.env
+node_modules/
+data/
+.git/
+__pycache__/
+.DS_Store
