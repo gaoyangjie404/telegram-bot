@@ -24,7 +24,7 @@ test("初始化：空目录建表成功，重复打开幂等且数据保留", ()
   upsertUser(db1, 101);
   db1.close();
   const db2 = openDb(p); // 再次打开不重建
-  assert.equal(db2.prepare("SELECT COUNT(*) AS n FROM schema_migrations").get().n, 1); // v1
+  assert.equal(db2.prepare("SELECT COUNT(*) AS n FROM schema_migrations").get().n, 3); // v1+v2+v3
   const users = db2.prepare("SELECT user_id FROM users").all();
   assert.equal(users.length, 1);
   const versions = db2.prepare("SELECT version FROM schema_migrations WHERE version='v1-sqlite-subscriptions'").all();

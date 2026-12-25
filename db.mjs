@@ -113,6 +113,92 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 ) STRICT;
 `,
   },
+  {
+    version: "v2-private-chat-history",
+    summary: "chat_history_settings/chat_messages（私聊聊天归档，默认关闭）",
+    sql: `
+CREATE TABLE IF NOT EXISTS chat_history_settings (
+  user_id             INTEGER PRIMARY KEY REFERENCES users(user_id),
+  enabled             INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+  revision            INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+  legacy_handled_at   INTEGER,
+  updated_at          INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id                  INTEGER PRIMARY KEY,
+  user_id             INTEGER NOT NULL REFERENCES chat_history_settings(user_id),
+  chat_id             INTEGER NOT NULL CHECK (chat_id = user_id),
+  source              TEXT NOT NULL CHECK (source IN (
+    'text', 'echo', 'ask', 'article_ask', 'voice', 'audio', 'video_note', 'photo', 'legacy'
+  )),
+  input_msg_id        INTEGER,
+  input_text          TEXT NOT NULL,
+  reply_text          TEXT NOT NULL,
+  message_at          INTEGER,
+  stored_at           INTEGER NOT NULL,
+  CHECK (length(input_text) > 0 OR length(reply_text) > 0),
+  CHECK (
+    (source = 'legacy' AND input_msg_id IS NULL AND message_at IS NULL)
+    OR
+    (source <> 'legacy' AND input_msg_id IS NOT NULL AND input_msg_id > 0
+      AND message_at IS NOT NULL)
+  ),
+  UNIQUE (user_id, input_msg_id)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS ix_chat_messages_page
+  ON chat_messages(user_id, message_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS ix_chat_messages_expiry
+  ON chat_messages(stored_at);
+`,
+  },
+  {
+    version: "v3-deploy-update-notices",
+    summary: "update_notice_settings/deployments/update_notice_deliveries（部署更新通知）",
+    sql: `
+CREATE TABLE IF NOT EXISTS update_notice_settings (
+  user_id          INTEGER PRIMARY KEY REFERENCES users(user_id),
+  private_chat_id  INTEGER NOT NULL UNIQUE CHECK (private_chat_id = user_id),
+  enabled          INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+  reachable        INTEGER NOT NULL DEFAULT 1 CHECK (reachable IN (0, 1)),
+  registered_at    INTEGER NOT NULL,
+  updated_at       INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS deployments (
+  deployment_id  TEXT PRIMARY KEY CHECK (length(trim(deployment_id)) > 0),
+  release_label  TEXT,
+  notice_text    TEXT NOT NULL CHECK (length(trim(notice_text)) > 0),
+  confirmed_at   INTEGER NOT NULL,
+  expires_at     INTEGER NOT NULL CHECK (expires_at > confirmed_at)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS update_notice_deliveries (
+  deployment_id  TEXT NOT NULL REFERENCES deployments(deployment_id),
+  user_id        INTEGER NOT NULL REFERENCES update_notice_settings(user_id),
+  status         TEXT NOT NULL CHECK (status IN (
+                   'pending', 'sending', 'retry', 'sent',
+                   'skipped', 'failed', 'uncertain')),
+  attempt_count  INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+  next_attempt_at INTEGER,
+  last_error_code TEXT,
+  telegram_msg_id INTEGER,
+  sent_at         INTEGER,
+  updated_at      INTEGER NOT NULL,
+  PRIMARY KEY (deployment_id, user_id),
+  CHECK (status NOT IN ('pending', 'retry') OR next_attempt_at IS NOT NULL),
+  CHECK (status <> 'sent' OR (sent_at IS NOT NULL AND telegram_msg_id IS NOT NULL))
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS ix_update_notice_due
+  ON update_notice_deliveries(next_attempt_at, deployment_id, user_id)
+  WHERE status IN ('pending', 'retry');
+
+CREATE INDEX IF NOT EXISTS ix_update_notice_user
+  ON update_notice_deliveries(user_id, deployment_id);
+`,
+  },
 ];
 
 // 打开并初始化数据库。失败抛错（调用方停止启动）。

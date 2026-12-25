@@ -14,8 +14,9 @@
   "private": true,
   "scripts": {
     "start": "node bot.mjs",
-    "test": "node --test test/regression.test.mjs test/features.test.mjs test/hot.test.mjs test/db.test.mjs",
-    "migrate:json": "node scripts/migrate-json.mjs"
+    "test": "node --test test/regression.test.mjs test/features.test.mjs test/hot.test.mjs test/db.test.mjs test/history.test.mjs",
+    "migrate:json": "node scripts/migrate-json.mjs",
+    "deploy:confirm": "node scripts/deploy-confirm.mjs"
   },
   "type": "module",
   "version": "1.0.0"

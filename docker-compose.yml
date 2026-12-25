@@ -4,6 +4,11 @@ services:
     container_name: telegram-bot
     restart: unless-stopped
     env_file: .env
+    environment:
+      - DEPLOY_NOTICE_ENABLED=${DEPLOY_NOTICE_ENABLED:-false}
+      - DEPLOY_NOTICE_RATE=${DEPLOY_NOTICE_RATE:-15}
+      - DEPLOY_NOTICE_TTL_HOURS=${DEPLOY_NOTICE_TTL_HOURS:-24}
+      - DEPLOYMENT_ID=${DEPLOYMENT_ID:-}
     depends_on:
       - hot-api
     volumes:

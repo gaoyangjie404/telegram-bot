@@ -197,3 +197,22 @@ docker compose up -d --build  # 改完代码后重新构建启动
   （`.env` 里设 `PROXY_URL`）或换境外服务器。
 - 订阅、提醒、待办、RSS、好价数据均持久化在 `data/` 目录，容器重启不丢。
 - 天气数据来自 [Open-Meteo](https://open-meteo.com/)，新闻来自知乎日报 RSS。
+
+## 📜 聊天记录（私聊归档，v2 迁移）
+
+- 默认关闭。私聊「📜 聊天记录」或 `/history` 开启后，保存你与机器人的私聊文字、语音转写、图片解读及对应回复，保留 90 天，可随时暂停或清空。
+- 仅本人可查（按 user_id 隔离）；群聊、菜单操作、搜索词、订阅推送、通知均不归档。清空会同时清空私聊 AI 上下文，保留保存开关。
+- 「导入旧记录」把当前 AI 上下文（最多 20 条）一次性导入，旧记录无时间标记，显示「时间未知」，只能导入一次。
+
+## 🚀 部署更新通知（v3 迁移）
+
+- 正式部署成功后，向「开启通知的私聊用户」发送一条更新通知（同一部署每人一条，24 小时过期）。普通重启/崩溃恢复不发送。
+- 用户开关：私聊「🔔 通知设置」或 `/updates on|off`；首次私聊默认开启。
+- 总开关：`.env` 的 `DEPLOY_NOTICE_ENABLED=false`（默认关）。启用后用正式部署脚本：
+  ```bash
+  ./scripts/deploy.sh --notes-file update-notes.txt --label v1.1.0
+  # 或仅预览收件人数与正文（不写入、不发送）：
+  docker compose run --rm bot node scripts/deploy-confirm.mjs --id <部署ID> --notes-file update-notes.txt --dry-run
+  ```
+- 部署 ID 由脚本生成（UUID，重试复用）；就绪检查匹配当前容器/进程后才确认。发送限速 `DEPLOY_NOTICE_RATE`（默认 15/秒），失败退避最多 5 次，用户屏蔽标记不可达并跳过后续批次。
+- 统计查询：`sqlite3 data/bot.sqlite "SELECT status, COUNT(*) FROM update_notice_deliveries WHERE deployment_id='...' GROUP BY status"`。

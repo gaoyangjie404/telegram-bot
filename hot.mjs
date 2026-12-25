@@ -198,9 +198,14 @@ export function renderHotList(snap, page = 0, now = Date.now()) {
   const timeStr = `${String(bj.getUTCHours()).padStart(2, "0")}:${String(bj.getUTCMinutes()).padStart(2, "0")}`;
   const headPlain = `🔥 ${snap.name}\n更新于 ${timeStr} · 北京时间 · 第 ${page + 1}/${pages} 页 · 共 ${items.length} 条\n${snap.stale ? `⚠️ 更新失败，以下为缓存${snap.staleReason ? `（${snap.staleReason}）` : ""}\n` : ""}`;
   const dispWidth = (s) => [...s].reduce((w, ch) => w + (ch.charCodeAt(0) > 0x2e7f ? 2 : 1), 0);
-  const trunc = (s, w) => (dispWidth(s) <= w ? s : [...s].slice(0, Math.max(0, w - 1)).join("") + "…");
+  const trunc = (s, w) => {
+    if (dispWidth(s) <= w) return s;
+    let n = 0, out = "";
+    for (const ch of s) { const cw = ch.charCodeAt(0) > 0x2e7f ? 2 : 1; if (n + cw > w - 1) return out + "…"; out += ch; n += cw; }
+    return out;
+  };
   const padD = (s, w) => s + " ".repeat(Math.max(0, w - dispWidth(s)));
-  const TITLE_W = 36;
+  const TITLE_W = 22;
   const lines = slice.map((it) => {
     const title = trunc(it.title, TITLE_W);
     const body = it.url && /^https?:\/\//.test(it.url)
