@@ -17,12 +17,16 @@ Docker 长轮询部署：不需要域名、不需要公网端口、不需要 HTT
 | `/ai` | 开/关 AI 聊天模式（开启后直接发文字即对话，带 20 条上下文） |
 | `/ask <问题>` | 单次向 AI 提问 |
 | `/search <关键词>` | 联网搜索（DuckDuckGo，免费无 key） |
-| `/rss add <链接> [名称]` | 订阅任意 RSS 源，每 15 分钟检查、有更新自动推送 |
-| `/todo` | 待办清单，按钮勾选完成（持久化） |
+| `/rss add <链接> [名称]` | 订阅任意 RSS 源，每 15 分钟检查、有更新自动推送（仅公网 http/https，内置 SSRF 防护） |
+| `/todo` | 待办清单，按钮勾选完成（持久化，分页，按用户隔离） |
+| `/deal add <关键词> [商城]` | 好价羊毛订阅，命中自动推送（按聊天去重，重启不重推） |
+| `/cancel` | 取消当前菜单等待状态 |
 
 - **按钮菜单**：`/start` 出现交互菜单，天气城市可动态增删（无默认城市）
 - **AI 联网模式**：菜单开启后，AI 回答前自动搜索资料引用
-- **图片识别**：发照片自动 OCR（Tesseract 中文）+ AI 解读总结
+- **图片识别**：发照片 → Gemini 看图转述 → 文字 AI 解读（Gemini 失败自动回退 OCR）
+- **语音识别**：发语音 → Gemini 转写 → 文字 AI 回答（接入 20 条上下文）
+- **访问限制**：`.env` 设 `ALLOWED_USER_IDS=用户ID` 启用自用白名单（可选）
 - **防刷屏限流**：@grammyjs/ratelimiter，每用户每分钟 20 条
 
 非命令的普通文字在 AI 模式下与 AI 对话，否则原样回显；
@@ -70,14 +74,111 @@ docker compose logs -f    # 看到「机器人 @xxx 已启动」即成功
 在 Windows 本机（Docker Desktop）上部署同理，在项目目录 PowerShell 执行上面命令。
 注意：本机跑意味着电脑关机 / Docker 停了机器人就离线；恢复后长轮询会把积压消息拉回来。
 
+## 新增功能（第二批）
+
+| 功能 | 命令 | 说明 |
+|---|---|---|
+| 消息转待办 | 回复消息发 `/todo`；`/todo due 编号 日期` | 回复原文存为待办；语音转写后点「提取待办」，勾选确认写入（草稿 10 分钟过期） |
+| 提醒管理 | `/remind 30 喝水`、`/remind 2027-01-15 09:00 开会`、私聊发「明天早上9点提醒我开会」「每周五下午5点写周报」 | 自然语言先预览确认；`/reminders` 管理（取消/延后/停止重复）；周期提醒重启合并补发 |
+| 每日简报 | `/digest` 预览；`/digest on`（默认 08:00 只含待办）；`/digest time 08:30`；`/digest settings` | 天气/RSS/好价可选「即时/仅简报/两者/关闭」；默认关闭，开启后不影响原推送 |
+| 稍后读 | 私聊发链接点「收藏」；`/save <链接> [#标签]`；`/readlater [all\|search 关键词\|tag 标签]`；`/readlater weekly on` | 去跟踪参数去重；每周日 09:00 未读提醒（默认关） |
+| 网页摘要 | `/summary <链接>`；回复摘要发 `/ask 问题` | 安全抓取（SSRF 校验）；正文作为不可信资料；独立于普通 AI 历史 |
+| 商品降价 | `/price` | **默认关闭**：未接入可信实时查价接口（京东/慢慢买接口实测失效）；好价订阅可用 |
+| 服务器状态 | 管理员私聊 `/status` 或菜单按钮 | 需配置 `ADMIN_USER_IDS` + 宿主机采集脚本（见下） |
+
+### 服务器状态启用步骤（Linux 宿主机）
+
+```bash
+# 1. 低权限运行采集脚本（每 30 秒更新 status.json，只读 /proc）
+mkdir -p /var/lib/tgbot-host-status
+nohup ./scripts/status-collector.sh /var/lib/tgbot-host-status >/dev/null 2>&1 &
+chown -R 1000:1000 /var/lib/tgbot-host-status   # 让容器内 node 用户可读
+
+# 2. 把 docker-compose.status.example.yml 的只读挂载合并进 docker-compose.yml
+# 3. .env 配置 ADMIN_USER_IDS=你的Telegram数字ID，重启容器
+```
+
+注意：采集的是**运行机器人的 Linux 宿主机**（Docker Desktop 上是 Linux 虚拟机，不是 Windows 主机）；
+机器人离线时无法查询。不挂载 Docker Socket，无监控端口，无远程执行。
+
+## Gemini 多模态配置（可选）
+
+在 https://aistudio.google.com 点「Get API key」，填入 `.env`：
+
+```ini
+GEMINI_API_KEY=你的key
+GEMINI_MODEL=gemini-3.5-flash-lite
+```
+
+配置后：发图片 = Gemini 看图转述 + 文字 AI 回答；发语音/音频/圆形视频 = Gemini 转写 + 文字 AI 回答。
+未配置 Gemini 时：图片回退 OCR（Tesseract 中文），语音提示未启用。
+
+## 访问限制（自用模式）
+
+机器人对公网开放时，任何知道用户名的人都能用它调用你的 AI key。在 `.env` 加：
+
+```ini
+ALLOWED_USER_IDS=123456789,987654321
+```
+
+（用户 ID 可通过给机器人发消息、查看日志或 @userinfobot 获得。）配置后仅名单内用户可使用全部功能；配置格式错误时机器人会拒绝启动并在日志说明。留空 = 所有人可用（兼容旧行为）。
+
+## SQLite 订阅与推送记录
+
+天气、RSS、好价订阅及推送记录保存在 `/app/data/bot.sqlite`（`BOT_DB_PATH` 可覆盖），原 JSON（subs.json/rss.json/deal.json）在迁移后作为只读备份保留。
+
+- 首次切换：先运行 `npm run migrate:json -- --dry-run` 预检 → `--apply` 导入（自动备份原 JSON，单事务，幂等，不生成任何历史发送记录）→ `--verify` 核对（integrity_check / foreign_key_check / 数量比对）。存在未导入旧数据时机器人会拒绝启动并提示。
+- 数据模型：`users`/`subscriptions`（软删除，取消保留历史）/`rss_seen`/`deal_baseline`/`deliveries`/`delivery_attempts`/`schema_migrations`。个人订阅以用户 ID 为所有者（第一版仅私聊创建）；旧群共享订阅所有者为空，需群管理员管理。
+- 推送：事件写入 deliveries（同一接收方同一事件唯一），30 秒扫描认领发送，失败指数退避最多 5 次，HTTP 429/被拉黑分类处理；重启后遗留 sending 标为 uncertain 不盲目重发。
+- 命令：`npm run migrate:json -- --dry-run|--apply|--verify`；回滚 = 停止新实例，用备份 JSON + 旧版本运行（切换后已产生新订阅/推送时先备份当前库再核对差异）。
+- 保留策略：已结束推送记录保留 90 天自动清理；RSS 已见记录每源保留最近 50 条。
+
+## 多平台热榜（/hot）
+
+主菜单「🔥 热榜」→ 平台选择页 → 平台实时榜单（每页 10 条，可翻页/刷新）。命令：`/hot` 打开热榜中心，`/hot 微博`（或 `/hot weibo`）直接查看；`/news` 保留知乎热榜。支持平台：微博 weibo、抖音 douyin、知乎 zhihu、小红书 rednote、百度 baidu、B站 bilibili、头条 toutiao。
+
+- 数据来自自部署的 [DailyHotApi](https://github.com/imsyy/DailyHotApi)（docker-compose 中的 `hot-api` 服务），bot 通过 `HOT_API_BASE_URL=http://hot-api:6688` 访问，配置见 `.env.example`。
+- 每平台缓存默认 5 分钟（`HOT_CACHE_TTL_SECONDS`），同平台并发请求合并；上游失败时展示 30 分钟内的旧缓存并标注「更新失败」，无缓存则明确报错并支持重试，不使用假数据。
+- 同一用户同平台刷新间隔 ≥30 秒；标题为可点击链接（HTML 转义，关闭预览）；回调数据 ≤64 字节。
+- 已实测（2026-12-25，本机聚合服务）：抖音 49 条 ✅、知乎 30 条 ✅、B站 100 条 ✅、头条 50 条 ✅；**微博 ❌（本服务器 IP 被上游 403）、百度 ❌（上游解析异常）、小红书 ❌（DailyHotApi 无此源）**——三者会显示「暂时无法获取」与重试按钮，待上游可用或更换数据源后自动恢复。
+
+## 持久化文件与旧数据兼容
+
+`data/` 目录（容器 `/app/data`）：
+
+| 文件 | 内容 |
+|---|---|
+| `subs.json` | 天气订阅（兼容旧 `{city}` 与新 `{cities:[], addedAt:{}}` 结构） |
+| `ai_state.json` | AI 开关与对话历史（私聊旧 `chatId` 键自动迁移；群聊新增 `chatId:userId` 按用户隔离，旧群级数据保留在原键下不被自动归属） |
+| `todo.json` | 待办（旧数据无 ID 时自动补发；私聊同理迁移，群聊按用户隔离） |
+| `rss.json` | RSS 订阅（新增 `pending` 待推送队列，兼容旧 `seen` 数组） |
+| `deal.json` / `deal_seen.json` | 好价订阅 / 已推送商品记录（7 天 TTL，防重启重推） |
+| `reminders.json` | 提醒（重启恢复：未到期重排、已到期补发） |
+| `weather_push.json` | 每日天气推送记录（按北京时间日期去重） |
+| `digest.json` | 简报设置/当日发送进度/好价简报队列/稍后读周提醒开关 |
+| `readlater.json` | 稍后读（按 聊天:用户 隔离） |
+| `summary_map.json` | 摘要消息→文章缓存映射（重启后仍可回复提问） |
+| `price.json` | 降价跟踪规则（查价未接入时不产生数据） |
+| `reminders.json`（扩展） | 提醒含重复规则 `repeat`/`nextAt`/延后标识；旧 `{due}` 格式自动迁移 |
+
+所有 JSON 写入均为「临时文件 + 原子替换」；文件损坏时保留原文件（另存 `.corrupt-*` 副本）并使用默认值。
+
+## 测试
+
+```bash
+npm test   # 回归测试（临时目录、模拟 DNS/数据，不访问真实接口）
+```
+
 ## 项目结构
 
 ```
 ├── bot.mjs              # 机器人主程序（全部功能）
+├── lib.mjs              # 纯逻辑工具（RSS 解析、SSRF 校验、原子存储等，可单测）
+├── test/                # 回归测试
 ├── Dockerfile           # node:22-slim，非 root 用户运行
 ├── docker-compose.yml   # restart: unless-stopped，data 卷持久化
 ├── .env                 # 密钥与配置（已被 .dockerignore / .gitignore 排除）
-└── data/                # 订阅数据 subs.json（容器重启不丢）
+└── data/                # 持久化数据（见上表）
 ```
 
 ## 常用命令
@@ -94,5 +195,5 @@ docker compose up -d --build  # 改完代码后重新构建启动
 - **同一个 token 只能跑一个实例**，多处同时开会互相抢消息报错。
 - 部署前确认所在机器能连上 `api.telegram.org`，连不上就给容器配代理
   （`.env` 里设 `PROXY_URL`）或换境外服务器。
-- 订阅和提醒数据：订阅存 `data/subs.json`（持久化）；`/remind` 存内存，容器重启会丢。
+- 订阅、提醒、待办、RSS、好价数据均持久化在 `data/` 目录，容器重启不丢。
 - 天气数据来自 [Open-Meteo](https://open-meteo.com/)，新闻来自知乎日报 RSS。

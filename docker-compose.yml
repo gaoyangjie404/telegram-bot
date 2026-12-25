@@ -4,5 +4,17 @@ services:
     container_name: telegram-bot
     restart: unless-stopped
     env_file: .env
+    depends_on:
+      - hot-api
     volumes:
       - ./data:/app/data
+      - /var/lib/tgbot-host-status:/app/host-status:ro
+
+  # 热榜聚合服务（DailyHotApi），bot 通过 http://hot-api:6688 访问
+  hot-api:
+    image: imsyy/dailyhot-api:latest
+    container_name: hot-api
+    restart: unless-stopped
+    # 如需宿主机直接访问，取消下面两行注释
+    # ports:
+    #   - "127.0.0.1:6688:6688"

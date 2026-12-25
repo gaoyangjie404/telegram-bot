@@ -4,9 +4,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr t
 WORKDIR /app
 
 COPY package.json package-lock.json ./
+COPY scripts ./scripts
 RUN npm ci --omit=dev
 
-COPY bot.mjs ./
+COPY bot.mjs lib.mjs features.mjs hot.mjs db.mjs subscriptions.mjs deliveries.mjs ./
 
 USER node
 
