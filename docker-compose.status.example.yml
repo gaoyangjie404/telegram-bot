@@ -1,0 +1,12 @@
+# docker-compose.status.example.yml —— 服务器状态功能的可选挂载示例
+# 用法：把本文件的 volumes 块合并进你的 docker-compose.yml。
+# 前提：在宿主机上用低权限用户运行 scripts/status-collector.sh
+#   nohup ./scripts/status-collector.sh /var/lib/tgbot-host-status >/dev/null 2>&1 &
+# （该目录须允许容器内 node 用户(uid 1000)读取：chown -R 1000:1000 /var/lib/tgbot-host-status）
+
+services:
+  bot:
+    # ……沿用现有服务定义，仅追加下面这一行只读挂载：
+    volumes:
+      - ./data:/app/data
+      - /var/lib/tgbot-host-status:/app/host-status:ro

@@ -1,1 +1,23 @@
-{"dependencies":{"@grammyjs/ratelimiter":"^1.2.1","grammy":"^1.0.0","https-proxy-agent":"^9.1.0","socks-proxy-agent":"^10.1.0"},"description":"用 grammY 写的 Telegram 机器人（Docker 长轮询部署）","engines":{"node":">=20"},"main":"bot.mjs","name":"my-telegram-bot","private":true,"scripts":{"start":"node bot.mjs"},"type":"module","version":"1.0.0"}
+{
+  "dependencies": {
+    "@grammyjs/ratelimiter": "^1.2.1",
+    "grammy": "^1.0.0",
+    "https-proxy-agent": "^9.1.0",
+    "socks-proxy-agent": "^10.1.0"
+  },
+  "description": "用 grammY 写的 Telegram 机器人（Docker 长轮询部署）",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "main": "bot.mjs",
+  "name": "my-telegram-bot",
+  "private": true,
+  "scripts": {
+    "start": "node bot.mjs",
+    "test": "node --test test/regression.test.mjs test/features.test.mjs test/hot.test.mjs test/db.test.mjs test/history.test.mjs",
+    "migrate:json": "node scripts/migrate-json.mjs",
+    "deploy:confirm": "node scripts/deploy-confirm.mjs"
+  },
+  "type": "module",
+  "version": "1.0.0"
+}

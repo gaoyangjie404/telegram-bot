@@ -4,3 +4,5 @@ data/
 .git/
 __pycache__/
 .DS_Store
+data/*.sqlite*
+data/*.sqlite-*
