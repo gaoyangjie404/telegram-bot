@@ -48,6 +48,8 @@ const helpText = [
   "/todo - 待办清单（/todo 加事项、/todo done 编号 完成）",
   "/search <关键词> - 联网搜索（DuckDuckGo）",
   "/rss add <链接> [名称] - 订阅 RSS 源，有更新自动推送；/rss del 编号 删除",
+  "/deal add <关键词> [商城] - 订阅好价羊毛，命中京东/淘宝/拼多多等优惠自动推送",
+  "/deal find <关键词> - 立即搜最近全平台好价",
   "发图片 - 自动 OCR 识别文字 + AI 解读",
   "",
   "直接发文字我会原样回你（AI 模式下则与 AI 对话）；图片/语音/文件/贴纸也能收到回复。",
@@ -59,6 +61,7 @@ function mainMenu() {
   return new InlineKeyboard()
     .text("🌤️ 天气", "wm").text("📰 知乎热榜", "news").row()
     .text("🔎 联网搜索开关", "web").text("🤖 AI 模式开关", "ai").row()
+    .text("🛒 好价羊毛", "deal").row()
     .text("✅ 我的待办", "todo").text("❓ 全部命令", "help");
 }
 
@@ -454,7 +457,22 @@ bot.on("message:text", async (ctx) => {
       reply_markup: weatherMenu(ctx.chat.id),
     });
   }
-  // 2) AI 模式
+  // 2) 正在等待好价订阅（点过「添加订阅」）
+  if (pendingDeal.has(id)) {
+    const parts = ctx.message.text.trim().split(/\s+/);
+    pendingDeal.delete(id);
+    const list = dealsOf(ctx.chat.id);
+    const rule = { kw: parts[0], mall: parts[1] || "" };
+    if (list.some((r) => r.kw === rule.kw && r.mall === rule.mall)) {
+      return ctx.reply("这个订阅已经存在了。");
+    }
+    list.push(rule);
+    saveDeals();
+    return ctx.reply(`✅ 已订阅好价：关键词「${rule.kw}」${rule.mall ? `｜商城「${rule.mall}」` : "｜全平台"}，命中后自动推送。`, {
+      reply_markup: mainMenu(),
+    });
+  }
+  // 3) AI 模式
   const s = aiOf(ctx.chat.id);
   if (!s.enabled) return ctx.reply("你说的是：" + ctx.message.text);
   if (!LLM_KEY) return ctx.reply("未配置 LLM_API_KEY");
@@ -618,44 +636,6 @@ bot.callbackQuery("web", async (ctx) => {
   );
 });
 
-// ---------- 图片识别：OCR + AI 解读 ----------
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-import { unlink } from "node:fs/promises";
-const execFileAsync = promisify(execFile);
-
-bot.on("message:photo", async (ctx) => {
-  const msg = await ctx.reply("📷 收到图片，识别中…");
-  try {
-    const photos = ctx.message.photo;
-    const best = photos[photos.length - 1];
-    const file = await ctx.api.getFile(best.file_id);
-    const url = `https://api.telegram.org/file/bot${token}/${file.file_path}`;
-    const buf = Buffer.from(await fetch(url).then((r) => r.arrayBuffer()));
-    const tmp = `/tmp/img_${Date.now()}.png`;
-    fs.writeFileSync(tmp, buf);
-    const { stdout } = await execFileAsync("tesseract", [tmp, "stdout", "-l", "chi_sim+eng"], {
-      maxBuffer: 10 * 1024 * 1024,
-    });
-    await unlink(tmp).catch(() => {});
-    const text = stdout.trim();
-    if (!text) return ctx.reply("图里没识别出文字。");
-    await ctx.reply(`📝 识别结果：\n${text.slice(0, 3000)}`);
-    if (LLM_KEY) {
-      try {
-        const answer = await chatAI([
-          { role: "system", content: AI_SYSTEM },
-          { role: "user", content: `下面是我从一张图片 OCR 出来的文字，请总结要点或解释内容：\n\n${text.slice(0, 3000)}` },
-        ]);
-        ctx.reply(`🤖 AI 解读：\n${answer}`);
-      } catch { /* OCR 结果已给出，解读失败不打扰 */ }
-    }
-  } catch (e) {
-    console.error("photo 出错：", e);
-    ctx.api.editMessageText(ctx.chat.id, msg.message_id, "图片处理失败，稍后再试。").catch(() => {});
-  }
-});
-
 // ---------- RSS 任意源订阅 ----------
 const RSS_FILE = `${DATA_DIR}/rss.json`;
 const rssFeeds = loadJson(RSS_FILE, {}); // { chatId: [{name, url, seen: [link...]}] }
@@ -732,6 +712,249 @@ async function checkRss() {
   }
 }
 setInterval(checkRss, 15 * 60_000);
+
+// ---------- 好价/羊毛订阅（什么值得买，覆盖京东/淘宝/拼多多等全平台） ----------
+const pendingDeal = new Set(); // 等待用户发送「关键词 商城」
+bot.callbackQuery("deal", async (ctx) => {
+  await ctx.answerCallbackQuery();
+  const list = dealsOf(ctx.chat.id);
+  const kb = new InlineKeyboard()
+    .text("➕ 添加订阅", "dealadd").row().text("« 返回", "back");
+  const body = list.length
+    ? ["🛒 你的好价订阅（每 15 分钟扫描全平台优惠）：",
+       ...list.map((r, i) => `${i + 1}. 关键词「${r.kw}」${r.mall ? `｜商城「${r.mall}」` : ""}`)].join("\n")
+    : "🛒 还没有订阅。\n点「添加订阅」，发「关键词 商城」（如：耳机 京东）即可盯梢全平台优惠。";
+  await ctx.editMessageText(body.join ? body.join("\n") : body, {
+    reply_markup: kb,
+  }).catch(() => ctx.reply(Array.isArray(body) ? body.join("\n") : body, { reply_markup: kb }));
+});
+bot.callbackQuery("dealadd", async (ctx) => {
+  await ctx.answerCallbackQuery();
+  pendingDeal.add(String(ctx.chat.id));
+  ctx.reply("请发送：关键词 商城（商城可省略，如：耳机 京东 或 只发 耳机）");
+});
+const DEAL_FILE = `${DATA_DIR}/deal.json`;
+const dealRules = loadJson(DEAL_FILE, {}); // { chatId: [{kw, mall}] }
+const dealSeen = new Set(); // 本次运行内已推过的 article_id
+function dealsOf(chatId) {
+  const id = String(chatId);
+  if (!dealRules[id]) dealRules[id] = [];
+  return dealRules[id];
+}
+function saveDeals() {
+  try {
+    saveJson(DEAL_FILE, dealRules);
+  } catch (e) {
+    console.error("保存好价规则失败：", e);
+  }
+}
+async function fetchDeals(pages = 3) {
+  const rows = [];
+  for (let p = 1; p <= pages; p++) {
+    try {
+      const r = await fetch(
+        `https://api.smzdm.com/v1/list?limit=20&page_no=${p}`,
+        { headers: { "User-Agent": "Mozilla/5.0" } },
+      ).then((x) => x.json());
+      const list = r?.data?.rows ?? r?.data?.list ?? [];
+      if (!list.length) break;
+      rows.push(...list);
+    } catch (e) {
+      console.error("抓取好价失败：", e.message);
+      break;
+    }
+  }
+  return rows;
+}
+function dealLine(r) {
+  return [
+    `💰 ${r.article_title}`,
+    `价格：${r.article_price || "见正文"}｜商城：${r.article_mall || "未知"}｜值 👍${r.article_worthy ?? "?"}`,
+    r.article_url,
+  ].join("\n");
+}
+function matchDeal(r, kw, mall) {
+  const title = r.article_title ?? "";
+  if (kw && !title.includes(kw)) return false;
+  if (mall && (r.article_mall ?? "") !== mall) return false;
+  return true;
+}
+bot.command("deal", (ctx) => {
+  const arg = (ctx.match ?? "").trim();
+  const list = dealsOf(ctx.chat.id);
+  if (!arg) {
+    return ctx.reply(
+      list.length
+        ? ["🛒 你的好价订阅（每 15 分钟扫描全平台优惠）：",
+           ...list.map((r, i) => `${i + 1}. 关键词「${r.kw}」${r.mall ? `｜商城「${r.mall}」` : ""}`)].join("\n")
+        : "用法：\n/deal add <关键词> [商城] — 订阅，如 /deal add 耳机 京东\n/deal find <关键词> — 立即搜最近好价\n/deal del 编号 — 删除订阅",
+    );
+  }
+  const add = arg.match(/^add\s+(\S+)\s*(\S*)$/);
+  if (add) {
+    list.push({ kw: add[1], mall: add[2] || "" });
+    saveDeals();
+    return ctx.reply(`✅ 已订阅好价：关键词「${add[1]}」${add[2] ? `｜商城「${add[2]}」` : "｜全平台"}，命中后自动推送。`);
+  }
+  const del = arg.match(/^del\s+(\d+)$/);
+  if (del) {
+    const i = Number(del[1]) - 1;
+    if (i < 0 || i >= list.length) return ctx.reply("编号不存在");
+    const [gone] = list.splice(i, 1);
+    saveDeals();
+    return ctx.reply(`已删除：${gone.kw}${gone.mall ? `（${gone.mall}）` : ""}`);
+  }
+  const find = arg.match(/^find\s+(.+)$/);
+  if (find) {
+    const kw = find[1];
+    return ctx.reply("搜索中…").then(async () => {
+      const rows = await fetchDeals(5);
+      const hits = rows.filter((r) => (r.article_title ?? "").includes(kw)).slice(0, 5);
+      ctx.reply(
+        hits.length
+          ? [`🛒 「${kw}」最近的全平台好价：`, ...hits.map(dealLine)].join("\n\n")
+          : `最近好价流里没搜到「${kw}」，可以 /deal add ${kw} 持续盯梢。`,
+      );
+    });
+  }
+  ctx.reply("用法：/deal add <关键词> [商城] / find <关键词> / del 编号 / list");
+});
+async function checkDeals() {
+  const rules = Object.entries(dealRules);
+  if (!rules.length) return;
+  const rows = await fetchDeals(3);
+  for (const [id, list] of rules) {
+    for (const rule of list) {
+      const hits = rows.filter((r) => matchDeal(r, rule.kw, rule.mall) && !dealSeen.has(r.article_id));
+      for (const r of hits.slice(0, 3)) {
+        dealSeen.add(r.article_id);
+        try {
+          await bot.api.sendMessage(id, dealLine(r));
+        } catch (e) {
+          console.error("好价推送失败：", e.message);
+        }
+      }
+    }
+  }
+  if (dealSeen.size > 500) dealSeen.clear();
+}
+setInterval(checkDeals, 15 * 60_000);
+
+// ---------- Gemini 多模态（看图 + 听语音） ----------
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { unlink } from "node:fs/promises";
+const execFileAsync = promisify(execFile);
+const GEMINI_KEY = process.env.GEMINI_API_KEY;
+const GEMINI_MODEL = "gemini-3.5-flash-lite";
+async function geminiChat(parts) {
+  const r = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_KEY}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts }],
+        generationConfig: { temperature: 0.7 },
+      }),
+    },
+  ).then((x) => x.json());
+  const text = r?.candidates?.[0]?.content?.parts
+    ?.map((p) => p.text ?? "")
+    .join("")
+    .trim();
+  if (!text) throw new Error(r?.error?.message ?? "Gemini 返回为空");
+  return text;
+}
+async function downloadTgFile(ctx, fileId) {
+  const file = await ctx.api.getFile(fileId);
+  const url = `https://api.telegram.org/file/bot${token}/${file.file_path}`;
+  return Buffer.from(await fetch(url).then((r) => r.arrayBuffer()));
+}
+
+bot.on("message:photo", async (ctx) => {
+  const msg = await ctx.reply("📷 收到图片，AI 看图中…");
+  try {
+    const photos = ctx.message.photo;
+    const buf = await downloadTgFile(ctx, photos[photos.length - 1].file_id);
+    const caption = ctx.message.caption || "";
+    // 1) Gemini 只做看图转述，不回答
+    const desc = await geminiChat([
+      { inline_data: { mime_type: "image/jpeg", data: buf.toString("base64") } },
+      {
+        text:
+          "请详细客观地描述这张图片：内容包括场景物体、画面中出现的一切文字（逐字转写）、图表数据等，供后续 AI 回答问题使用，不要自己回答或评价。",
+      },
+    ]);
+    // 2) 原文字 AI（星辰）基于描述回答
+    const question = caption || "请解读这张图片的内容和要点。";
+    const answer = await chatAI([
+      { role: "system", content: AI_SYSTEM },
+      { role: "user", content: `一张图片的内容描述如下：\n【图片描述】${desc.slice(0, 3000)}\n\n用户的问题/请求：${question}` },
+    ]);
+    await ctx.reply(`👁️ 图片内容：${desc.slice(0, 800)}\n\n─────────\n🤖 AI 回答：\n${answer.slice(0, 2500)}`);
+    await ctx.api.deleteMessage(ctx.chat.id, msg.message_id).catch(() => {});
+  } catch (e) {
+    console.error("gemini 看图出错：", e);
+    // 回退 OCR
+    try {
+      const photos = ctx.message.photo;
+      const buf = await downloadTgFile(ctx, photos[photos.length - 1].file_id);
+      const tmp = `/tmp/img_${Date.now()}.png`;
+      fs.writeFileSync(tmp, buf);
+      const { stdout } = await execFileAsync("tesseract", [tmp, "stdout", "-l", "chi_sim+eng"], {
+        maxBuffer: 10 * 1024 * 1024,
+      });
+      await unlink(tmp).catch(() => {});
+      const text = stdout.trim();
+      await ctx.api.editMessageText(
+        ctx.chat.id,
+        msg.message_id,
+        text ? `📝 识别结果（AI 看图失败，回退 OCR）：\n${text.slice(0, 3000)}` : "图片处理失败，稍后再试。",
+      ).catch(() => {});
+    } catch {
+      ctx.api.editMessageText(ctx.chat.id, msg.message_id, "图片处理失败，稍后再试。").catch(() => {});
+    }
+  }
+});
+
+bot.on(["message:voice", "message:audio", "message:video_note"], async (ctx) => {
+  const m = ctx.message;
+  const fileId = m.voice?.file_id ?? m.audio?.file_id ?? m.video_note?.file_id;
+  const mime = m.audio?.mime_type || "audio/ogg";
+  const msg = await ctx.reply("🎤 收到语音，AI 听写中…");
+  try {
+    if (!GEMINI_KEY) return ctx.api.editMessageText(ctx.chat.id, msg.message_id, "未配置 GEMINI_API_KEY");
+    const buf = await downloadTgFile(ctx, fileId);
+    // 1) Gemini 只做语音转写
+    const transcript = await geminiChat([
+      { inline_data: { mime_type: mime, data: buf.toString("base64") } },
+      { text: "只输出这段语音的简体中文文字转写，保留原意，不要回答、不要解释、不要添加任何其他内容。" },
+    ]);
+    // 2) 原文字 AI（星辰）基于转写回答
+    const s = aiOf(ctx.chat.id);
+    const useHistory = s.enabled;
+    if (useHistory) pushHistory(ctx.chat.id, "user", transcript);
+    const answer = await chatAI([
+      { role: "system", content: AI_SYSTEM },
+      ...(useHistory ? aiOf(ctx.chat.id).history : [{ role: "user", content: transcript }]),
+    ]);
+    if (useHistory) pushHistory(ctx.chat.id, "assistant", answer);
+    await ctx.reply(`🎤 你说的是：${transcript.slice(0, 800)}\n\n─────────\n🤖 AI 回答：\n${answer.slice(0, 2500)}`);
+    await ctx.api.deleteMessage(ctx.chat.id, msg.message_id).catch(() => {});
+  } catch (e) {
+    console.error("gemini 语音出错：", e);
+    ctx.api.editMessageText(ctx.chat.id, msg.message_id, "语音处理失败：" + (e.message ?? e)).catch(() => {});
+  }
+});
+
+bot.command("vision", async (ctx) => {
+  ctx.reply(
+    GEMINI_KEY
+      ? "多模态已开启：直接发图片 = AI 看图（可配文字提问，如发送带说明的照片）；发语音 = AI 听写并回答。"
+      : "未配置 GEMINI_API_KEY，请在 .env 配置后重启。",
+  );
+});
 
 // 出错不崩，记日志继续跑
 bot.catch((err) => {
