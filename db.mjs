@@ -199,6 +199,54 @@ CREATE INDEX IF NOT EXISTS ix_update_notice_user
   ON update_notice_deliveries(user_id, deployment_id);
 `,
   },
+  {
+    version: "v4-data-hub",
+    summary: "热榜快照持久化、AI 长期记忆、好价关键词过滤（subscriptions 扩列）",
+    sql: `
+CREATE TABLE IF NOT EXISTS hot_snapshots (
+  platform TEXT PRIMARY KEY,
+  day TEXT NOT NULL,
+  items TEXT NOT NULL,
+  item_count INTEGER NOT NULL,
+  fetched_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS user_memories (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL REFERENCES users(user_id),
+  content TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS ix_user_memories ON user_memories(user_id, updated_at);
+
+ALTER TABLE subscriptions ADD COLUMN keywords TEXT NOT NULL DEFAULT '';
+ALTER TABLE subscriptions ADD COLUMN exclude_keywords TEXT NOT NULL DEFAULT '';
+`,
+  },
+  {
+    version: "v5-admin-audit",
+    summary: "管理员查看审计日志（谁、何时、看了谁的归档）",
+    sql: `
+CREATE TABLE IF NOT EXISTS admin_audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  admin_id INTEGER NOT NULL,
+  target_user_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS ix_admin_audit_target ON admin_audit(target_user_id, created_at);
+`,
+  },
+  {
+    version: "v6-digest-queue",
+    summary: "简报与即时推送分开确认，保留未发送的 RSS 和好价正文",
+    sql: `
+ALTER TABLE deliveries ADD COLUMN digest_payload TEXT;
+CREATE INDEX ix_digest_pending ON deliveries(chat_id, kind, id) WHERE digest_payload IS NOT NULL;
+`,
+  },
 ];
 
 // 打开并初始化数据库。失败抛错（调用方停止启动）。

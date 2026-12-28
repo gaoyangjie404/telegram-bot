@@ -29,8 +29,7 @@ Docker 长轮询部署：不需要域名、不需要公网端口、不需要 HTT
 - **访问限制**：`.env` 设 `ALLOWED_USER_IDS=用户ID` 启用自用白名单（可选）
 - **防刷屏限流**：@grammyjs/ratelimiter，每用户每分钟 20 条
 
-非命令的普通文字在 AI 模式下与 AI 对话，否则原样回显；
-图片 / 语音 / 视频 / 文件 / 贴纸 / 位置消息也会自动确认回复。
+开启 AI 模式后，普通文字进入对话。关闭时仍可使用菜单、提醒、链接收藏和转发保存，其余普通文字不回复。
 
 ## AI 聊天
 
@@ -91,7 +90,7 @@ docker compose logs -f    # 看到「机器人 @xxx 已启动」即成功
 ```bash
 # 1. 低权限运行采集脚本（每 30 秒更新 status.json，只读 /proc）
 mkdir -p /var/lib/tgbot-host-status
-nohup ./scripts/status-collector.sh /var/lib/tgbot-host-status >/dev/null 2>&1 &
+nohup bash ./scripts/status-collector.sh /var/lib/tgbot-host-status >/dev/null 2>&1 &
 chown -R 1000:1000 /var/lib/tgbot-host-status   # 让容器内 node 用户可读
 
 # 2. 把 docker-compose.status.example.yml 的只读挂载合并进 docker-compose.yml
@@ -129,6 +128,7 @@ ALLOWED_USER_IDS=123456789,987654321
 
 - 首次切换：先运行 `npm run migrate:json -- --dry-run` 预检 → `--apply` 导入（自动备份原 JSON，单事务，幂等，不生成任何历史发送记录）→ `--verify` 核对（integrity_check / foreign_key_check / 数量比对）。存在未导入旧数据时机器人会拒绝启动并提示。
 - 数据模型：`users`/`subscriptions`（软删除，取消保留历史）/`rss_seen`/`deal_baseline`/`deliveries`/`delivery_attempts`/`schema_migrations`。个人订阅以用户 ID 为所有者（第一版仅私聊创建）；旧群共享订阅所有者为空，需群管理员管理。
+- SQLite v6 在首次启动时自动为 `deliveries` 增加 `digest_payload` 字段及索引。升级前建议备份数据库。RSS 和好价的即时推送与简报分开确认，简报发送成功才移除本批内容，旧版好价队列仍可继续发送。
 - 推送：事件写入 deliveries（同一接收方同一事件唯一），30 秒扫描认领发送，失败指数退避最多 5 次，HTTP 429/被拉黑分类处理；重启后遗留 sending 标为 uncertain 不盲目重发。
 - 命令：`npm run migrate:json -- --dry-run|--apply|--verify`；回滚 = 停止新实例，用备份 JSON + 旧版本运行（切换后已产生新订阅/推送时先备份当前库再核对差异）。
 - 保留策略：已结束推送记录保留 90 天自动清理；RSS 已见记录每源保留最近 50 条。
@@ -210,9 +210,42 @@ docker compose up -d --build  # 改完代码后重新构建启动
 - 用户开关：私聊「🔔 通知设置」或 `/updates on|off`；首次私聊默认开启。
 - 总开关：`.env` 的 `DEPLOY_NOTICE_ENABLED=false`（默认关）。启用后用正式部署脚本：
   ```bash
-  ./scripts/deploy.sh --notes-file update-notes.txt --label v1.1.0
+  bash ./scripts/deploy.sh --notes-file update-notes.txt --label v1.1.0
   # 或仅预览收件人数与正文（不写入、不发送）：
-  docker compose run --rm bot node scripts/deploy-confirm.mjs --id <部署ID> --notes-file update-notes.txt --dry-run
+  docker compose run --rm -T bot node scripts/deploy-confirm.mjs --id <部署ID> --notes-file - --dry-run < update-notes.txt
   ```
 - 部署 ID 由脚本生成（UUID，重试复用）；就绪检查匹配当前容器/进程后才确认。发送限速 `DEPLOY_NOTICE_RATE`（默认 15/秒），失败退避最多 5 次，用户屏蔽标记不可达并跳过后续批次。
 - 统计查询：`sqlite3 data/bot.sqlite "SELECT status, COUNT(*) FROM update_notice_deliveries WHERE deployment_id='...' GROUP BY status"`。
+
+## 🧠 AI 长期记忆（v4 迁移）
+
+- 私聊 AI 对话中自动提取你的长期偏好（常用城市、称呼、语气、兴趣），存 SQLite（每用户上限 20 条），跨会话生效。
+- `/memory` 或主菜单「🧠 AI 记忆」查看，点条目删除或清空；记忆只在私聊注入，互不可见。
+
+## 🩺 管理员自检
+
+- `/checkup` 随时自检（仅管理员）：容器、宿主机采集器心跳（>5 分钟判异常）、CPU/内存/磁盘（磁盘>85%/内存>90% 报警）、数据库可写、推送队列积压、通知滞留。
+- 每天 09:00 自动检查，**有异常才推管理员**，同类问题一天最多 1 条。
+
+## 🔥 热榜 SQLite 快照
+
+- 抓取成功自动落库（每平台保留 7 天）；接口失败时自动取最近 24 小时内的快照兜底，标注「已用最近保存的热榜快照」。
+
+## 🛒 好价关键词过滤 & ⏰ 重复提醒
+
+- `/deal add 耳机 [商城] [包含词…] [排除:二手 数据线]`：标题需命中包含词（任一）且不含排除词才推送；按钮订阅同样可用「包含 耳机｜排除 二手」格式。
+- `/remind` 新增：`每周一、三、五 9点 喝水`、`每月1日 09:00 交房租`、`每天 10:00 14:00 18:30 喝水`（确认后一次创建多条）。每月 29 至 31 日的提醒遇到没有该日期的月份会跳过该月。
+
+## 🧰 工具箱（v6 批次）
+
+主菜单新增「🧰 工具箱」，发送 `/help` 查看命令。新命令一览：
+
+- `/voice todo` 语音快捷指令：说「明天下午三点开会」直接建提醒（识别不出时间存待办）；`/voice chat` 切回 AI 对话
+- `/fx add USD 7.30` 汇率订阅（低于/高于触发，每小时检查，触发后一天最多提醒 1 次）；币价 `/fx add BTC 100000 up`（对 USDT）
+- `/gh add owner/repo` GitHub 新版本监听（每 30 分钟）
+- `/watch add https://... 关键词` 网页变化监控（每 30 分钟，推送差异片段）
+- `/pomo 25` 番茄钟，`/pomo stop` 结束；每 4 轮自动长休息
+- 私聊发文件（≤20MB）即存云盘，`/files` 列表、`/files get <编号>` 取回、`/files del <编号>` 删除，个人配额 500MB
+- 转发消息给机器人即存随手存，`/saved [关键词]` 搜索、`/saved del <编号>` 删除
+- 回复消息发 `/tr` 翻译（默认英语，`/tr 日语` 换语言）
+- 晨报新增「今日提醒」段落，按聊天筛选当天未完成的提醒。

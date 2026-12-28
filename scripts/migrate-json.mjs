@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { openDb } from "../db.mjs";
 import { upsertUser, addSubscription } from "../subscriptions.mjs";
 
@@ -13,7 +14,7 @@ const argVal = (n, d) => { const i = args.indexOf(n); return i >= 0 && args[i + 
 const DATA_DIR = argVal("--dir", process.env.DATA_DIR ?? path.resolve("data"));
 const DB_PATH = argVal("--db", process.env.BOT_DB_PATH ?? path.join(DATA_DIR, "bot.sqlite"));
 const MODE = opt("--dry-run") ? "dry" : opt("--apply") ? "apply" : opt("--verify") ? "verify" : null;
-const IS_MAIN = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname ? decodeURIComponent(new URL(import.meta.url).pathname) : "");
+const IS_MAIN = process.argv[1] && fs.realpathSync(process.argv[1]) === import.meta.filename;
 const MARKER = "legacy-json-v1";
 const sha16 = (s) => crypto.createHash("sha256").update(s).digest("hex").slice(0, 16);
 const isSafeInt = (n) => Number.isSafeInteger(n);
@@ -113,9 +114,12 @@ function dryRun() {
   const { anomalies, counts, sourceHash } = parseSources(DATA_DIR);
   let marker = "none";
   if (fs.existsSync(DB_PATH)) {
-    const db = openDb(DB_PATH);
-    marker = checkMarkerState(db, sourceHash);
-    db.close();
+    const db = new DatabaseSync(DB_PATH, { readOnly: true });
+    try {
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'").get()) {
+        marker = checkMarkerState(db, sourceHash);
+      }
+    } finally { db.close(); }
   }
   console.log("== 预检（只读，未修改任何文件） ==");
   console.log(`异常/提示：${anomalies.length ? anomalies.join("；") : "无"}`);
@@ -133,11 +137,15 @@ function checkMarkerState(db, sourceHash) {
 }
 
 function apply() {
-  const db = openDb(DB_PATH);
   const { anomalies, counts, subsList, sourceHash } = parseSources(DATA_DIR);
+  const db = openDb(DB_PATH);
   const state = checkMarkerState(db, sourceHash);
-  if (state === "done") { console.log("✔ 已导入过相同数据（幂等）：本次新增 0 条。"); return; }
-  if (state === "changed") throw new Error("已导入过但源文件发生变化：为避免恢复已取消的订阅，已停止自动导入，请人工核对后处理。");
+  if (state !== "none") {
+    db.close();
+    if (state === "changed") throw new Error("已导入过但源文件发生变化：为避免恢复已取消的订阅，已停止自动导入，请人工核对后处理。");
+    console.log("✔ 已导入过相同数据（幂等）：本次新增 0 条。");
+    return;
+  }
   // 备份源文件（不可变副本）
   const backupDir = path.join(DATA_DIR, `migrate-backup-${Date.now()}`);
   fs.mkdirSync(backupDir, { recursive: true });
@@ -191,13 +199,13 @@ function apply() {
 }
 
 function verify() {
-  const db = openDb(DB_PATH);
+  const { counts, sourceHash } = parseSources(DATA_DIR);
+  const db = new DatabaseSync(DB_PATH, { readOnly: true });
   const ic = db.prepare("PRAGMA integrity_check").get();
   const fk = db.prepare("PRAGMA foreign_key_check").all();
   console.log(`integrity_check: ${ic.integrity_check}`);
-  const fkRows = db.prepare("PRAGMA foreign_key_check").all();
   console.log(`foreign_key_check: ${fk.length === 0 ? "OK（无异常）" : JSON.stringify(fk)}`);
-  const { counts } = parseSources(DATA_DIR);
+  const marker = checkMarkerState(db, sourceHash);
   const q = (sql) => db.prepare(sql).get().n ?? 0;
   const actual = {
     users: q(`SELECT COUNT(*) AS n FROM users`),
@@ -210,8 +218,11 @@ function verify() {
   console.log("源 → 库：", JSON.stringify({ expected: counts, db: actual }));
   const mism = actual.users !== counts.users || actual.weather !== counts.weather
     || actual.rss !== counts.rss || actual.deal !== counts.deal || actual.rssSeen !== counts.rssSeen;
-  console.log(mism ? "❌ 数量不一致，请人工核对" : "✅ 核对通过（推送记录为 0，不生成历史送达）");
-  if (mism) process.exitCode = 1;
+  db.close();
+  if (mism || ic.integrity_check !== "ok" || fk.length || marker !== "done") {
+    console.error(`❌ 核对失败，请检查数量、完整性及迁移标记（${marker}）`);
+    process.exitCode = 1;
+  } else console.log(`✅ 核对通过（当前推送记录 ${actual.deliveries} 条）`);
 }
 
 function main() {

@@ -2,6 +2,8 @@
 import fs from "node:fs";
 import net from "node:net";
 import dns from "node:dns";
+import http from "node:http";
+import https from "node:https";
 
 // ---------- 日志脱敏 ----------
 export function maskSecret(text, secrets = []) {
@@ -11,7 +13,7 @@ export function maskSecret(text, secrets = []) {
   }
   t = t.replace(/bot\d+:[\w-]+/g, "bot***:***"); // bot token in URL
   t = t.replace(/([?&]key=)[^&\s"']+/g, "$1***"); // ?key=... (Gemini)
-  t = t.replace(/(https?:\/\/)[^\s/"']+:[^\s/"']+@/g, "$1***:***@"); // userinfo
+  t = t.replace(/((?:https?|socks\w*):\/\/)[^\s/"']+:[^\s/"']+@/gi, "$1***:***@"); // userinfo
   return t.slice(0, 600);
 }
 
@@ -93,38 +95,34 @@ export function isPublicIp(ip) {
     return true;
   }
   if (net.isIPv6(ip)) {
-    const low = ip.toLowerCase();
-    if (low === "::" || low === "::1") return false;
-    if (low.startsWith("fe8") || low.startsWith("fe9") || low.startsWith("fea") || low.startsWith("feb")) return false; // 链路本地
-    if (/^f[cd]/.test(low)) return false; // ULA（fc00::/7）
-    if (low.startsWith("ff")) return false; // 组播
-    const v4 = low.match(/::ffff:(\d+\.\d+\.\d+\.\d+)/);
-    if (v4) return isPublicIp(v4[1]); // IPv4-mapped
-    return true;
+    // 仅接受全局单播，排除本地地址、IPv4 映射和隧道地址。
+    return /^[23][0-9a-f]{3}:/i.test(ip) && !/^(?:2002:|2001:0*:)/i.test(ip) && !ip.includes("%");
   }
   return false;
 }
 
 // lookup 可注入用于测试；返回校验后的 URL 字符串，不通过则抛错
-export async function assertPublicUrl(rawUrl, { lookup = (h) => dns.promises.lookup(h, { all: true }) } = {}) {
+async function publicTarget(rawUrl, lookup = (h) => dns.promises.lookup(h, { all: true })) {
   let u;
   try {
     u = new URL(rawUrl);
   } catch {
     throw new Error("RSS 地址格式无效");
   }
+  if (u.username || u.password) throw new Error("网址不能包含登录凭据");
   if (u.protocol !== "http:" && u.protocol !== "https:") {
     throw new Error("RSS 只支持 http/https 地址");
   }
   const host = u.hostname.startsWith("[") ? u.hostname.slice(1, -1) : u.hostname;
   // 字面量 IP 直接校验；域名解析后校验全部地址
+  let addrs;
   if (net.isIP(host)) {
     if (!isPublicIp(host)) throw new Error("拒绝非公网地址");
+    addrs = [{ address: host, family: net.isIP(host) }];
   } else {
     if (/^localhost$/i.test(host) || host.endsWith(".local") || host.endsWith(".internal")) {
       throw new Error("拒绝非公网地址");
     }
-    let addrs;
     try {
       addrs = await lookup(host);
     } catch {
@@ -134,7 +132,52 @@ export async function assertPublicUrl(rawUrl, { lookup = (h) => dns.promises.loo
       throw new Error("拒绝解析到非公网地址的域名");
     }
   }
-  return u.toString();
+  return { u, addrs };
+}
+
+export async function assertPublicUrl(rawUrl, { lookup } = {}) {
+  return (await publicTarget(rawUrl, lookup)).u.toString();
+}
+
+export async function readBounded(body, maxBytes) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of body ?? []) {
+    size += chunk.byteLength;
+    if (size > maxBytes) throw new Error("响应过大");
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, size);
+}
+
+// 校验和连接使用同一批地址，保留原域名用于 Host 和 TLS。每次跳转单独校验。
+export async function safeFetchText(url, timeoutMs = 15_000, { lookup, get } = {}) {
+  for (let hop = 0; hop <= 3; hop++) {
+    const { u, addrs } = await publicTarget(url, lookup);
+    const request = get ?? (u.protocol === "https:" ? https.get : http.get);
+    const res = await new Promise((resolve, reject) => {
+      request(u, {
+        agent: false, signal: AbortSignal.timeout(timeoutMs),
+        headers: { "User-Agent": "Mozilla/5.0", "Accept-Encoding": "identity" },
+        lookup: (_, opts, cb) => {
+          if (opts.all) cb(null, addrs);
+          else cb(null, addrs[0].address, addrs[0].family);
+        },
+      }, resolve).on("error", reject);
+    });
+    if (res.statusCode >= 300 && res.statusCode < 400) {
+      res.destroy();
+      if (!res.headers.location) throw new Error("重定向缺少目标");
+      url = new URL(res.headers.location, u).href;
+      continue;
+    }
+    if (res.statusCode !== 200) {
+      res.destroy();
+      throw new Error(`HTTP ${res.statusCode}`);
+    }
+    return (await readBounded(res, 5 * 1024 * 1024)).toString("utf8");
+  }
+  throw new Error("重定向次数过多");
 }
 
 // ---------- 好价去重（持久化 + TTL 淘汰） ----------

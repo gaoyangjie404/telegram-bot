@@ -17,6 +17,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ "$SKIP_NOTICE" == 0 && -n "$NOTES_FILE" && ! -r "$NOTES_FILE" ]]; then
+  echo "无法读取更新说明文件" >&2
+  exit 1
+fi
 DEPLOYMENT_ID="$(cat /proc/sys/kernel/random/uuid)"
 echo "[1/5] 部署 ID：$DEPLOYMENT_ID（同一次部署重试请复用该 ID）"
 
@@ -34,10 +38,11 @@ for i in $(seq 1 60); do
   if docker compose exec -T bot node -e "
     const fs = require('fs');
     try {
-      const r = JSON.parse(fs.readFileSync('/app/data/deploy-ready.json', 'utf8'));
-      process.exit(r.ok && r.deployment_id === process.env.DEPLOYMENT_ID && r.pid === process.pid ? 0 : 1);
+      const r = JSON.parse(fs.readFileSync((process.env.DATA_DIR || '/app/data') + '/deploy-ready.json', 'utf8'));
+      if (!r.ok || r.deployment_id !== process.argv[1] || r.deployment_id !== process.env.DEPLOYMENT_ID || r.pid !== 1) process.exit(1);
+      process.kill(r.pid, 0);
     } catch { process.exit(1); }
-  " 2>/dev/null; then
+  " "$DEPLOYMENT_ID" 2>/dev/null; then
     READY=1; break
   fi
 done
@@ -48,8 +53,24 @@ fi
 echo "就绪确认：当前容器、部署 ID、本次进程匹配。"
 
 echo "[5/5] 确认部署…"
+if [[ "$SKIP_NOTICE" == 1 ]]; then
+  echo "[完成] 已跳过通知。"
+  exit 0
+fi
 CONFIRM_ARGS=(--id "$DEPLOYMENT_ID")
-[[ -n "$NOTES_FILE" ]] && CONFIRM_ARGS+=(--notes-file "$NOTES_FILE")
+if [[ -n "$NOTES_FILE" ]]; then
+  CONFIRM_ARGS+=(--notes-file -)
+else
+  NOTES_FILE=/dev/null
+  CONFIRM_ARGS+=(--notes "机器人已重新部署，服务运行正常。")
+fi
 [[ -n "$LABEL" ]] && CONFIRM_ARGS+=(--label "$LABEL")
-docker compose exec -T -e DEPLOYMENT_ID="$DEPLOYMENT_ID" bot node scripts/deploy-confirm.mjs "${CONFIRM_ARGS[@]}"
+docker compose exec -T bot node scripts/deploy-confirm.mjs "${CONFIRM_ARGS[@]}" < "$NOTES_FILE" || {
+  status=$?
+  if [[ "$status" == 2 ]]; then
+    echo "[完成] 更新通知已关闭。"
+    exit 0
+  fi
+  exit "$status"
+}
 echo "[完成] 部署 ID=$DEPLOYMENT_ID。通知由机器人后台队列按限速发送。"

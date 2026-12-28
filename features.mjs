@@ -21,13 +21,16 @@ export function parseReminderText(text, now = Date.now()) {
   const t = String(text ?? "").trim();
   const p = bjParts(now);
   const mk = (dayOff, h, min, repeat, content) => {
-    if (!/^(每天|每周[一二三四五六日]|今天|明天|后天)/.test(t) && dayOff === null) {
-      // 只有时间词：默认今天，已过则明天（文档标注的明确规则）
-      dayOff = bjStamp(p.y, p.m, p.d, h, min) <= now ? 1 : 0;
+    if (h == null || h > 23 || min > 59) return { ok: false, reason: "无法识别时间" };
+    let due;
+    if (repeat) {
+      due = nextReminderTime({ repeat, hour: h, minute: min }, now);
+    } else {
+      due = bjStamp(p.y, p.m, p.d + (dayOff ?? 0), h, min);
+      if (dayOff == null && due <= now) due += 24 * 3600_000;
+      if (due <= now) return { ok: false, reason: "时间必须晚于当前时间" };
     }
-    const due = bjStamp(p.y, p.m, p.d + dayOff, h, min);
-    if (due <= now && !repeat) return { ok: false, reason: "时间必须晚于当前时间" };
-    return { ok: true, due, repeat: repeat ?? null, content, hour: h, minute: min };
+    return { ok: true, due, repeat, content: content || "提醒", hour: h, minute: min };
   };
   // 绝对时间：YYYY-MM-DD HH:MM 内容
   const abs = t.match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{1,2}):(\d{2})\s+(.+)$/);
@@ -40,70 +43,67 @@ export function parseReminderText(text, now = Date.now()) {
     if (due <= now) return { ok: false, reason: "时间必须晚于当前时间" };
     return { ok: true, due, repeat: null, content };
   }
-  // 重复：每天[早上|上午|中午|下午|晚上]H点[半]
-  let m = t.match(/^(每天)\s*(?:早上|上午|中午|下午|晚上)?\s*(\d{1,2})点(半|30分?)?\s*(.*)$/);
-  if (m) {
-    const h = to24(m[2], wordOfDay(t));
-    if (h === null) return { ok: false, reason: "无法识别时间" };
-    return mk(null, h, m[3] ? 30 : 0, { type: "daily" }, m[4] || "提醒");
+  // 多时间点各自计算下一次，已经过去的时间点从明天开始。
+  const multi = t.match(/^每天\s*((?:\d{1,2}[:：]\d{2}\s+)+)(.+)$/);
+  if (multi) {
+    const times = [];
+    for (const s of multi[1].trim().split(/\s+/)) {
+      const [hour, minute] = s.split(/[:：]/).map(Number);
+      const r = mk(null, hour, minute, { type: "daily" }, multi[2]);
+      if (!r.ok) return r;
+      if (!times.some((x) => x.due === r.due)) times.push({ hour, minute, due: r.due });
+    }
+    return { ok: true, ...times[0], multi: true, times, repeat: { type: "daily" }, content: multi[2] };
   }
-  // 每周X [下午]H点
-  m = t.match(/^每周([一二三四五六日])\s*(?:早上|上午|中午|下午|晚上)?\s*(\d{1,2})点(半|30分?)?\s*(.*)$/);
-  if (m) {
-    const h = to24(m[2], wordOfDay(t));
-    if (h === null) return { ok: false, reason: "无法识别时间" };
-    // 下一个周X（含今天若未过）
-    const targetWd = WD_NAMES[m[1]];
-    let off = (targetWd - p.wd + 7) % 7;
-    if (off === 0 && bjStamp(p.y, p.m, p.d, h, 0) <= now) off = 7;
-    return mk(off, h, 0, { type: "weekly", weekday: targetWd }, m[4] || "提醒");
+  // 只解析开头的时间修饰词，正文中的“下午”等词不参与时间换算。
+  const m = t.match(/^(每天|每周[一二三四五六日](?:[、，,]?[一二三四五六日])*|每月\d{1,2}日|今天|明天|后天)?\s*(早上|上午|中午|下午|晚上)?\s*(?:(\d{1,2})[:：](\d{2})|(\d{1,2}|[一二两三四五六七八九十]|十[一二])点(半|\d{1,2}分?)?)\s*(.*)$/);
+  if (!m || (!m[1] && !m[2])) return { ok: false, reason: "无法识别提醒时间，请补充明确的日期和时间" };
+  const [, day, period, hh, mm, hourWord, minuteWord, content] = m;
+  const hourText = hh ?? hourWord;
+  const cnHour = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一", "十二"];
+  let h = /^\d+$/.test(hourText) ? Number(hourText) : cnHour.indexOf(hourText.replace("两", "二"));
+  const min = mm ? Number(mm) : minuteWord === "半" ? 30 : Number(minuteWord?.replace("分", "") ?? 0);
+  if (period && (h < 1 || h > 12)) return { ok: false, reason: "无法识别时间" };
+  if (period === "下午" || period === "晚上" || period === "中午") {
+    if (h < 12) h += 12;
+  } else if (period && h === 12) h = 0;
+
+  if (day === "每天") return mk(null, h, min, { type: "daily" }, content);
+  if (day?.startsWith("每周")) {
+    const weekdays = [...new Set([...day.slice(2)].map((c) => WD_NAMES[c]).filter((v) => v != null))];
+    const rule = weekdays.length === 1 ? { type: "weekly", weekday: weekdays[0] } : { type: "weekly_multi", weekdays };
+    return mk(null, h, min, rule, content);
   }
-  // 今天/明天/后天 [早上|下午|晚上]H点[半] 内容
-  m = t.match(/^(今天|明天|后天)\s*(?:早上|上午|中午|下午|晚上)?\s*(\d{1,2})点(半|30分?)?\s*(.+)$/);
-  if (m) {
-    const off = { 今天: 0, 明天: 1, 后天: 2 }[m[1]];
-    const h = to24(m[2], wordOfDay(t));
-    if (h === null) return { ok: false, reason: "无法识别时间" };
-    return mk(off, h, m[3] ? 30 : 0, null, m[4]);
+  if (day?.startsWith("每月")) {
+    const monthday = Number(day.slice(2, -1));
+    if (monthday < 1 || monthday > 31) return { ok: false, reason: "无效日期" };
+    return mk(null, h, min, { type: "monthly", monthday }, content);
   }
-  // 仅时间词：早上9点提醒我开会（无明确日期 → 今天/明天规则）
-  m = t.match(/^(?:早上|上午|中午|下午|晚上)\s*(\d{1,2})点(半|30分?)?\s+(.+)$/);
-  if (m) {
-    const h = to24(m[1], wordOfDay(t));
-    if (h === null) return { ok: false, reason: "无法识别时间" };
-    return mk(null, h, m[2] ? 30 : 0, null, m[3]);
-  }
-  return { ok: false, reason: "无法识别提醒时间，请补充明确的日期和时间" };
-}
-function wordOfDay(t) {
-  if (/晚上/.test(t)) return "晚上";
-  if (/下午/.test(t)) return "下午";
-  if (/中午/.test(t)) return "中午";
-  return "早上";
-}
-function to24(hourStr, word) {
-  const h = Number(hourStr);
-  if (!Number.isInteger(h) || h < 1 || h > 12) return null;
-  if (word === "下午" || word === "晚上") return h === 12 ? 12 : h + 12;
-  return h === 12 ? 0 : h; // 中午12点→12? 统一：上午12点视为0点
+  return mk({ 今天: 0, 明天: 1, 后天: 2 }[day], h, min, null, content);
 }
 
-// 下一次触发时间（UTC 时间戳）。item: {repeat, hour, minute, weekday, nextAt}
+// 下一次触发时间严格晚于 now。兼容旧数据把重复规则的字段保存在顶层。
 export function nextReminderTime(item, now = Date.now()) {
   const p = bjParts(now);
-  if (item.repeat?.type === "daily") {
-    let t = bjStamp(p.y, p.m, p.d, item.hour, item.minute);
-    if (t <= now) t += 24 * 3600_000;
-    return t;
+  const rule = item.repeat;
+  if (rule?.type === "daily") {
+    const t = bjStamp(p.y, p.m, p.d, item.hour, item.minute);
+    return t > now ? t : t + 24 * 3600_000;
   }
-  if (item.repeat?.type === "weekly") {
-    const wd = item.weekday ?? 1;
+  if (rule?.type === "weekly" || rule?.type === "weekly_multi") {
+    const days = rule.weekdays ?? item.weekdays ?? [rule.weekday ?? item.weekday ?? 1];
     for (let off = 0; off <= 7; off++) {
       const t = bjStamp(p.y, p.m, p.d + off, item.hour, item.minute);
-      const wd2 = bjParts(t).wd;
-      if (wd2 === wd && t > now) return t;
+      if (days.includes((p.wd + off) % 7) && t > now) return t;
     }
-    return now + 7 * 24 * 3600_000;
+  }
+  if (rule?.type === "monthly") {
+    // 29~31 日在短月可能不存在，跳过该月，不让 Date 自动滚到下月初。
+    const day = rule.monthday ?? item.monthday ?? 1;
+    for (let off = 0; off <= 2; off++) {
+      const t = bjStamp(p.y, p.m + off, day, item.hour, item.minute);
+      if (t > now && bjParts(t).d === day) return t;
+    }
   }
   return item.nextAt ?? now;
 }

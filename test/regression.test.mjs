@@ -12,6 +12,8 @@ import {
   parseFeed,
   isPublicIp,
   assertPublicUrl,
+  safeFetchText,
+  readBounded,
   dealSeenPrune,
   dealKey,
   bjDateString,
@@ -129,6 +131,31 @@ test("assertPublicUrl：公网域名通过并返回规范化 URL", async () => {
   const lookup = async () => [{ address: "93.184.216.34", family: 4 }];
   const out = await assertPublicUrl("http://ok.example/rss", { lookup });
   assert.equal(out, "http://ok.example/rss");
+});
+
+test("网页抓取复用已校验的地址，逐跳检查，流式读取限制大小", async () => {
+  const hosts = [];
+  const lookup = async (host) => {
+    hosts.push(host);
+    return [{ address: "93.184.216.34", family: 4 }];
+  };
+  const get = (url, opts, cb) => {
+    opts.lookup(url.hostname, { all: true }, (err, addresses) => {
+      assert.equal(err, null);
+      assert.equal(addresses[0].address, "93.184.216.34");
+    });
+    if (url.hostname === "first.example") {
+      cb({ statusCode: 302, headers: { location: "https://second.example/" }, destroy() {} });
+    } else {
+      cb(Object.assign([Buffer.from("a"), Buffer.from("b")], { statusCode: 200 }));
+    }
+    return { on() {} };
+  };
+  assert.equal(await safeFetchText("https://first.example", 1000, { lookup, get }), "ab");
+  assert.deepEqual(hosts, ["first.example", "second.example"]);
+  await assert.rejects(readBounded([Buffer.alloc(2), Buffer.alloc(3)], 4), /响应过大/);
+  await assert.rejects(assertPublicUrl("https://user:pass@example.org"), /凭据/);
+  assert.equal(isPublicIp("::ffff:7f00:1"), false);
 });
 
 // ---------- 好价去重 ----------

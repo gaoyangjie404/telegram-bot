@@ -5,7 +5,9 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { execFileSync } from "node:child_process";
-const runMigrate = (args) => { try { return execFileSync("node", ["scripts/migrate-json.mjs", ...args], { cwd: path.resolve(import.meta.dirname, ".."), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }); } catch (e) { return `${e.stdout ?? ""}${e.stderr ?? ""}`; } };
+const runMigrate = (args) => execFileSync(process.execPath, ["scripts/migrate-json.mjs", ...args], {
+  cwd: path.resolve(import.meta.dirname, ".."), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+});
 import { openDb } from "../db.mjs";
 import { upsertUser, addSubscription, listSubscriptions, getSubscription, cancelSubscription } from "../subscriptions.mjs";
 import * as D from "../deliveries.mjs";
@@ -24,7 +26,7 @@ test("初始化：空目录建表成功，重复打开幂等且数据保留", ()
   upsertUser(db1, 101);
   db1.close();
   const db2 = openDb(p); // 再次打开不重建
-  assert.equal(db2.prepare("SELECT COUNT(*) AS n FROM schema_migrations").get().n, 3); // v1+v2+v3
+  assert.equal(db2.prepare("SELECT COUNT(*) AS n FROM schema_migrations").get().n, 6);
   const users = db2.prepare("SELECT user_id FROM users").all();
   assert.equal(users.length, 1);
   const versions = db2.prepare("SELECT version FROM schema_migrations WHERE version='v1-sqlite-subscriptions'").all();
@@ -148,7 +150,11 @@ test("迁移：任务书虚拟样例导入 2 用户/4 天气/1 RSS/2 好价/2 �
   assert.equal(src.counts.deliveries, 0);
   // apply
   const dbp = path.join(dir, "bot.sqlite");
-  runMigrate(["--apply", "--dir", dir, "--db", dbp]);
+  const opts = ["--dir", dir, "--db", dbp];
+  assert.match(runMigrate(["--dry-run", ...opts]), /预计导入/);
+  assert.equal(fs.existsSync(dbp), false);
+  assert.match(runMigrate(["--apply", ...opts]), /导入完成/);
+  assert.match(runMigrate(["--verify", ...opts]), /核对通过/);
   const db = new DatabaseSync(dbp);
   const q = (sql) => db.prepare(sql).get().n ?? 0;
   assert.equal(q("SELECT COUNT(*) AS n FROM users"), 2);
@@ -167,8 +173,7 @@ test("迁移：任务书虚拟样例导入 2 用户/4 天气/1 RSS/2 好价/2 �
   assert.equal(q("SELECT COUNT(*) AS n FROM subscriptions WHERE cancelled_at IS NULL"), 6);
   // 损坏 JSON 报错
   fs.writeFileSync(path.join(dir, "deal.json"), "{bad json");
-  const out = runMigrate(["--apply", "--dir", dir, "--db", dbp]);
-  assert.match(out, /损坏|失败/);
+  assert.throws(() => runMigrate(["--apply", ...opts]), /损坏|失败/);
   // integrity
   const ic = db.prepare("PRAGMA integrity_check").get();
   assert.equal(ic.integrity_check, "ok");
@@ -189,5 +194,59 @@ test("多用户负载：1000 虚拟用户入队/查询", () => {
   const claimed = D.claimDueDeliveries(db, { limit: 2000 });
   assert.equal(claimed.length, 1000);
   for (const c of claimed.slice(0, 10)) D.markSent(db, c.id);
-  assert.ok(true);
+  db.close();
+});
+
+test("v5 升级保留待发任务，预检不改表", () => {
+  const { db, dir } = tmpDb();
+  const dbp = path.join(dir, "bot.sqlite");
+  upsertUser(db, 101);
+  const sub = addSubscription(db, { userId: 101, chatId: 101, kind: "rss", target: "https://example.org" });
+  D.enqueueDelivery(db, { subscriptionId: sub.id, chatId: 101, kind: "rss", eventKey: "old", payload: "legacy" });
+  // 仅在临时测试库中还原 v5 表结构。
+  db.exec("DROP INDEX ix_digest_pending; ALTER TABLE deliveries DROP COLUMN digest_payload; DELETE FROM schema_migrations WHERE version='v6-digest-queue'");
+  db.close();
+  runMigrate(["--dry-run", "--dir", dir, "--db", dbp]);
+  const old = new DatabaseSync(dbp, { readOnly: true });
+  assert.equal(old.prepare("SELECT COUNT(*) AS n FROM schema_migrations").get().n, 5);
+  old.close();
+  const upgraded = openDb(dbp);
+  const row = upgraded.prepare("SELECT status, payload, digest_payload FROM deliveries").get();
+  assert.equal(row.status, "pending");
+  assert.equal(row.payload, "legacy");
+  assert.equal(row.digest_payload, null);
+  assert.deepEqual(upgraded.prepare("PRAGMA foreign_key_check").all(), []);
+  upgraded.close();
+});
+
+test("RSS 基线、50 条上限、入队回滚、双渠道、每批 5 条不消耗多余重试", () => {
+  const db = openDb(":memory:");
+  upsertUser(db, 101);
+  const { id } = addSubscription(db, { userId: 101, chatId: 101, kind: "rss", target: "https://example.org" });
+  const sub = getSubscription(db, id);
+  const entries = Array.from({ length: 50 }, (_, i) => ({ title: "内容" + i, guid: String(i), link: "https://example.org/" + i }));
+  D.queueFeed(db, sub, entries, "both");
+  assert.equal(D.pendingCount(db, 101, "rss"), 0);
+  const next = entries.map((e, i) => ({ ...e, guid: "next" + i }));
+  assert.throws(() => D.queueFeed(db, { ...sub, chat_id: 102 }, next, "both"), /FOREIGN KEY/);
+  D.queueFeed(db, sub, next, "both");
+  D.queueFeed(db, sub, next, "both");
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM rss_seen").get().n, 50);
+  assert.equal(D.pendingCount(db, 101, "rss"), 50);
+  for (let batch = 0; batch < 10; batch++) {
+    const rows = D.claimDueDeliveries(db, { limit: 30 });
+    assert.equal(rows.length, 5);
+    for (const r of rows) D.markSent(db, r.id, { msgId: 99 });
+  }
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM delivery_attempts").get().n, 50);
+  const items = D.digestItems(db, 101, "rss");
+  assert.equal(items.length, 5);
+  assert.match(items[0].payload, /内容0/);
+  D.acknowledgeDigest(db, 101, items.map((r) => r.id));
+  assert.equal(D.digestItems(db, 101, "rss", 50).length, 45);
+  D.queueFeed(db, sub, [{ ...entries[0], guid: "digest-only" }], "digest");
+  D.queueFeed(db, sub, [{ ...entries[0], guid: "off" }], "off");
+  assert.equal(D.digestItems(db, 101, "rss", 50).length, 46);
+  assert.equal(D.pendingCount(db, 101, "rss"), 0);
+  db.close();
 });

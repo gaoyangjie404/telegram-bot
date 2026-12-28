@@ -8,10 +8,10 @@ export function upsertUser(db, userId, displayName = null) {
               VALUES (?, ?, ?, ?, ?)
               ON CONFLICT(user_id) DO UPDATE SET last_seen_at = excluded.last_seen_at,
                 display_name = COALESCE(excluded.display_name, users.display_name)`)
-    .run(userId, displayName ?? null, userId, userId, now);
+    .run(userId, displayName ?? null, now, now, now);
 }
 
-export function addSubscription(db, { userId, chatId, kind, target, mall = "", name = null, firstDueAt = null, dealBaselinePending = 0 }) {
+export function addSubscription(db, { userId, chatId, kind, target, mall = "", name = null, firstDueAt = null, dealBaselinePending = 0, keywords = "", excludeKeywords = "" }) {
   if (!Number.isInteger(chatId)) throw new Error(`非法聊天 ID：${chatId}`);
   const isGroup = chatId < 0;
   if (isGroup && userId != null) throw new Error("群共享订阅所有者必须为空");
@@ -20,9 +20,9 @@ export function addSubscription(db, { userId, chatId, kind, target, mall = "", n
   if (existing) return { id: existing.id, existed: true };
   const now = Date.now();
   db.prepare(
-    `INSERT INTO subscriptions (user_id, chat_id, kind, target, mall, name, enabled, created_at, updated_at, first_due_at, deal_baseline_pending)
-     VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
-  ).run(userId ?? null, chatId, kind, target, mall, name, now, now, firstDueAt, dealBaselinePending);
+    `INSERT INTO subscriptions (user_id, chat_id, kind, target, mall, name, enabled, created_at, updated_at, first_due_at, deal_baseline_pending, keywords, exclude_keywords)
+     VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
+  ).run(userId ?? null, chatId, kind, target, mall, name, now, now, firstDueAt, dealBaselinePending, keywords ?? "", excludeKeywords ?? "");
   const id = db.prepare("SELECT last_insert_rowid() AS id").get().id;
   return { id, existed: false };
 }
@@ -37,13 +37,13 @@ function findActive(db, { chatId, kind, target, mall = "" }) {
 // 列出当前用户（或群共享）某类型的有效订阅
 export function listSubscriptions(db, { chatId, kind }) {
   return db.prepare(
-    `SELECT id, user_id, chat_id, kind, target, mall, name, enabled, created_at, first_due_at, rss_baseline_at, deal_baseline_pending
+    `SELECT id, user_id, chat_id, kind, target, mall, name, enabled, created_at, first_due_at, rss_baseline_at, deal_baseline_pending, keywords, exclude_keywords
      FROM subscriptions WHERE chat_id = ? AND kind = ? AND cancelled_at IS NULL ORDER BY id`,
   ).all(chatId, kind);
 }
 export function getSubscription(db, id) {
   return db.prepare(
-    `SELECT id, user_id, chat_id, kind, target, mall, name, enabled, created_at, updated_at, cancelled_at, first_due_at, rss_baseline_at, deal_baseline_pending
+    `SELECT id, user_id, chat_id, kind, target, mall, name, enabled, created_at, updated_at, cancelled_at, first_due_at, rss_baseline_at, deal_baseline_pending, keywords, exclude_keywords
      FROM subscriptions WHERE id = ? AND cancelled_at IS NULL`,
   ).get(id);
 }
@@ -52,7 +52,7 @@ export function getSubscription(db, id) {
 // 个人：ownerUserId 必须匹配 user_id 且 chat_id === user_id。
 // 群共享：ownerUserId=null 且传入的 chatId 必须等于记录 chat_id（调用方需先核实管理员身份）。
 export function cancelSubscription(db, id, { ownerUserId = null, chatId = null } = {}) {
-  const row = db.prepare("SELECT id, user_id, chat_id, kind, target FROM subscriptions WHERE id = ? AND cancelled_at IS NULL").get(id);
+  const row = getSubscription(db, id);
   if (!row) return null;
   if (ownerUserId === null) {
     if (!chatId || row.chat_id !== chatId || row.user_id !== null) return null;

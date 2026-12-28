@@ -41,6 +41,7 @@ export function bumpRevision(db, userId, now = Date.now()) {
   db.prepare("UPDATE chat_history_settings SET revision = revision + 1, updated_at = ? WHERE user_id = ?").run(now, userId);
 }
 export function markLegacyHandled(db, userId, now = Date.now()) {
+  ensureSettings(db, userId, now);
   db.prepare(
     "UPDATE chat_history_settings SET legacy_handled_at = COALESCE(legacy_handled_at, ?), revision = revision + 1, updated_at = ? WHERE user_id = ?"
   ).run(now, now, userId);
@@ -139,7 +140,7 @@ function truncFor(s, max) {
 function makeSummary(r) {
   const src = SOURCE_NAMES[r.source] ?? "消息";
   const when = r.message_at
-    ? new Date(r.message_at + 8 * 3600_000).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", month: "long", day: "numeric", hour: "2-digit", minute: "2-digit" })
+    ? new Date(r.message_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", month: "long", day: "numeric", hour: "2-digit", minute: "2-digit" })
     : "旧记录 · 时间未知";
   return {
     id: r.id, when, source: src,

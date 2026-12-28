@@ -4,6 +4,7 @@
 //   npm run deploy:confirm -- --id <部署ID> [--notes-file <说明文件> | --notes <文字>] [--label <版本标签>] [--dry-run]
 // --dry-run：仅预览收件人数与通知正文，不写部署记录、不建任务、不发送。
 import fs from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { openDb } from "../db.mjs";
 import * as U from "../updates.mjs";
 
@@ -17,7 +18,7 @@ const notesFile = argOf("--notes-file");
 const notesInline = argOf("--notes");
 const label = argOf("--label");
 const dryRun = args.includes("--dry-run");
-const DB_PATH = process.env.BOT_DB_PATH || "/app/data/bot.sqlite";
+const DB_PATH = process.env.BOT_DB_PATH || `${process.env.DATA_DIR || "data"}/bot.sqlite`;
 
 function fail(msg) {
   console.error(`[部署确认失败] ${msg}`);
@@ -29,7 +30,7 @@ if (!notesFile && !notesInline) fail("缺少更新说明：--notes-file <文件>
 let noticeText = notesInline ?? "";
 if (notesFile) {
   try {
-    noticeText = fs.readFileSync(notesFile, "utf8").trim();
+    noticeText = fs.readFileSync(notesFile === "-" ? 0 : notesFile, "utf8").trim();
   } catch (e) {
     fail(`说明文件读取失败：${e.message}`);
   }
@@ -38,7 +39,7 @@ if (!noticeText) noticeText = "机器人已重新部署，服务运行正常。"
 
 let db;
 try {
-  db = openDb(DB_PATH);
+  db = dryRun ? new DatabaseSync(DB_PATH, { readOnly: true }) : openDb(DB_PATH);
 } catch (e) {
   fail(`数据库无法打开（${DB_PATH}）：${e.message}`);
 }

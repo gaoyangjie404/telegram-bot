@@ -97,6 +97,8 @@ async function fetchFromAlapi(plat, token, fetchImpl) {
     return { ok: true, fromCache: false, ...snap };
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 async function doFetch(plat, baseUrl, opts) {

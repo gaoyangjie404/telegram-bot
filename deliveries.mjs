@@ -12,16 +12,65 @@ export const dealEventKey = (article) => {
 };
 
 // 入队：同一 (chat, kind, event) 只一条有效记录（唯一索引兜底）；重复返回 null
-export function enqueueDelivery(db, { subscriptionId, chatId, kind, eventKey, payload = null, nextAttemptAt = null }) {
+export function enqueueDelivery(db, { subscriptionId, chatId, kind, eventKey, payload = null, nextAttemptAt = null, mode = "independent" }) {
+  if (mode === "off") return null;
   const now = Date.now();
+  // msg_id=0 沿用仅并入简报的约定。即时发送完成只清理 payload。
+  const onlyDigest = mode === "digest";
+  const digestPayload = onlyDigest || mode === "both" ? payload : null;
   try {
     db.prepare(
-      `INSERT INTO deliveries (subscription_id, chat_id, kind, event_key, payload, status, next_attempt_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
-    ).run(subscriptionId, chatId, kind, eventKey, payload ?? null, nextAttemptAt ?? now, now, now);
+      `INSERT INTO deliveries (subscription_id, chat_id, kind, event_key, payload, digest_payload, status,
+         next_attempt_at, sent_at, telegram_msg_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(subscriptionId, chatId, kind, eventKey, onlyDigest ? null : payload, digestPayload,
+      onlyDigest ? "sent" : "pending", onlyDigest ? null : nextAttemptAt ?? now,
+      onlyDigest ? now : null, onlyDigest ? 0 : null, now, now);
     return db.prepare("SELECT last_insert_rowid() AS id").get().id;
   } catch (e) {
     if (/uq_delivery_event|UNIQUE constraint failed: deliveries\.chat_id/i.test(String(e?.message ?? ""))) return null; // 已入队，幂等
+    throw e;
+  }
+}
+
+export function digestItems(db, chatId, kind, limit = 5) {
+  return db.prepare(`SELECT d.id, d.digest_payload AS payload FROM deliveries d
+    JOIN subscriptions s ON s.id=d.subscription_id
+    WHERE d.chat_id=? AND d.kind=? AND d.digest_payload IS NOT NULL AND d.status <> 'cancelled'
+      AND s.enabled=1 AND s.cancelled_at IS NULL ORDER BY d.id LIMIT ?`).all(chatId, kind, limit);
+}
+
+export function acknowledgeDigest(db, chatId, ids) {
+  if (!ids.length) return;
+  db.prepare(`UPDATE deliveries SET digest_payload=NULL WHERE chat_id=? AND id IN (${ids.map(() => "?").join(",")})`)
+    .run(chatId, ...ids);
+}
+
+// RSS 已见标记与推送入队必须同时成功，否则下一轮还要能重试。
+export function queueFeed(db, sub, entries, mode) {
+  db.exec("BEGIN");
+  try {
+    const active = db.prepare("SELECT rss_baseline_at FROM subscriptions WHERE id=? AND enabled=1 AND cancelled_at IS NULL").get(sub.id);
+    if (active && entries.length) {
+      const baseline = active.rss_baseline_at == null;
+      const seen = db.prepare("INSERT OR IGNORE INTO rss_seen (subscription_id, item_key, link, origin, recorded_at) VALUES (?, ?, ?, ?, ?)");
+      const now = Date.now();
+      for (const e of entries.slice(0, 50)) {
+        const added = seen.run(sub.id, e.guid, e.link, baseline ? "baseline" : "queued", now);
+        if (baseline || !added.changes) continue;
+        enqueueDelivery(db, {
+          subscriptionId: sub.id, chatId: sub.chat_id, kind: "rss", mode,
+          eventKey: rssEventKey(sub.target, e), payload: JSON.stringify({ title: e.title, link: e.link, name: sub.name }),
+        });
+      }
+      if (baseline) db.prepare("UPDATE subscriptions SET rss_baseline_at=? WHERE id=?").run(now, sub.id);
+      db.prepare(`DELETE FROM rss_seen WHERE rowid IN (
+        SELECT rowid FROM rss_seen WHERE subscription_id=? ORDER BY recorded_at DESC, rowid DESC LIMIT -1 OFFSET 50
+      )`).run(sub.id);
+    }
+    db.exec("COMMIT");
+  } catch (e) {
+    db.exec("ROLLBACK");
     throw e;
   }
 }
@@ -34,14 +83,18 @@ export function claimDueDeliveries(db, { limit = 20, now = Date.now() } = {}) {
      ORDER BY next_attempt_at, id LIMIT ?`,
   ).all(now, limit);
   const claimed = [];
+  const rssPerChat = new Map();
   db.exec("BEGIN");
   try {
     for (const r of rows) {
+      // 同聊天每批最多发送 5 条 RSS，其余留待下一批，不占失败重试次数。
+      if (r.kind === "rss" && rssPerChat.get(r.chat_id) >= 5) continue;
       const res = db.prepare(
         `UPDATE deliveries SET status = 'sending', attempt_count = attempt_count + 1, last_attempt_at = ?, updated_at = ?
          WHERE id = ? AND status IN ('pending','retry')`,
       ).run(now, now, r.id);
       if (Number(res.changes) !== 1) continue; // 并发被其他调度器认领
+      if (r.kind === "rss") rssPerChat.set(r.chat_id, (rssPerChat.get(r.chat_id) ?? 0) + 1);
       db.prepare("INSERT INTO delivery_attempts (delivery_id, attempt_no, started_at, outcome) VALUES (?, ?, ?, 'sending')")
         .run(r.id, r.attempt_count + 1, now);
       claimed.push(r);
@@ -75,7 +128,7 @@ export function markSent(db, id, { msgId = 0, clearPayload = true } = {}) {
 export function markRetry(db, id, { errorCode = "UNKNOWN" } = {}) {
   const now = Date.now();
   const { attempt_count } = db.prepare("SELECT attempt_count FROM deliveries WHERE id = ?").get(id);
-  if (attempt_count >= 5) return markFinal(db, id, "failed", errorCode);
+  if (attempt_count >= MAX_ATTEMPTS) return markFinal(db, id, "failed", errorCode);
   const nextAt = now + Math.min(60_000 * 2 ** (attempt_count - 1), 30 * 60_000);
   db.exec("BEGIN");
   try {
