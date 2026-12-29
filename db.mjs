@@ -247,6 +247,26 @@ ALTER TABLE deliveries ADD COLUMN digest_payload TEXT;
 CREATE INDEX ix_digest_pending ON deliveries(chat_id, kind, id) WHERE digest_payload IS NOT NULL;
 `,
   },
+  {
+    version: "v7-workspace",
+    summary: "个人设置、工具数据、订阅运行记录和模型用量",
+    sql: `
+CREATE TABLE workspace_state (
+  owner INTEGER NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL CHECK(json_valid(value)),
+  PRIMARY KEY(owner, name)
+) STRICT;
+CREATE TABLE subscription_activity (
+  kind TEXT NOT NULL, sub_id INTEGER NOT NULL, checked_at INTEGER, sent_at INTEGER,
+  errors INTEGER NOT NULL DEFAULT 0, reason TEXT,
+  PRIMARY KEY(kind, sub_id)
+) STRICT;
+CREATE TABLE model_usage (
+  user_id INTEGER NOT NULL, day TEXT NOT NULL, model TEXT NOT NULL, calls INTEGER NOT NULL,
+  input INTEGER NOT NULL, output INTEGER NOT NULL, unmetered INTEGER NOT NULL,
+  PRIMARY KEY(user_id, day, model)
+) STRICT;
+`,
+  },
 ];
 
 // 打开并初始化数据库。失败抛错（调用方停止启动）。

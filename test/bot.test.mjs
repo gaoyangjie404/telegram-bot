@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Bot, InputFile } from "grammy";
+import { InputFile } from "grammy";
 import { bjStamp, parseReminderText, nextReminderTime } from "../features.mjs";
 import { parseVoiceIntent, todaysReminders } from "../extras.mjs";
 
@@ -20,7 +20,8 @@ before(async () => {
   Object.assign(process.env, {
     DATA_DIR: dir, BOT_DB_PATH: ":memory:", BOT_TOKEN: "123:test", ADMIN_USER_IDS: "101",
     HOST_STATUS_FILE: path.join(dir, "test-status.json"), ALLOWED_USER_IDS: "", PROXY_URL: "",
-    LLM_API_KEY: "", GEMINI_API_KEY: "test", DEPLOY_NOTICE_ENABLED: "false", HOT_API_BASE_URL: "https://hot.invalid",
+    BACKUP_DIR:path.join(dir,"backups"),BACKUP_KEY:"",BACKUP_ENABLED:"false",MONITOR_ENABLED:"false",MONITOR_URLS:"",
+    PRICE_SOURCE:"", EXPRESS_SOURCE:"",LLM_MODELS:"demo,demo2",LLM_RATES:"{}",LLM_API_KEY: "", GEMINI_API_KEY: "test", DEPLOY_NOTICE_ENABLED: "false", HOT_API_BASE_URL: "https://hot.invalid",
   });
   fs.writeFileSync(path.join(dir, "ai_state.json"), JSON.stringify({
     102: { enabled: false, history: [{ role: "user", content: "旧问题" }, { role: "assistant", content: "旧答复" }] },
@@ -39,8 +40,8 @@ before(async () => {
     if (!fetchMock) throw new Error("测试未配置网络响应");
     return fetchMock(...args);
   });
-  mock.method(Bot.prototype, "start", async function () {
-    bot = this;
+  ({bot}=await import("../bot.mjs"));
+  {
     bot.botInfo = { id: 123, is_bot: true, username: "test_bot", first_name: "test" };
     bot.api.config.use(async (_, method, payload) => {
       calls.push({ method, ...payload });
@@ -49,8 +50,7 @@ before(async () => {
         method === "getChatMember" ? { status: "member" } : { message_id: ++seq };
       return { ok: true, result };
     });
-  });
-  await import("../bot.mjs");
+  }
 });
 after(() => {
   mock.restoreAll();
@@ -230,4 +230,141 @@ test("热榜故障快照保留平台名与可用的翻页、刷新按钮", async
   assert.match((await dispatch(150, button(fallback, "hot:weibo:1"))).text, /热榜11/);
   clock = now;
   fetchMock = null;
+});
+
+test("工作台、跨库查询和详情重新授权，不跨群或跨用户",async()=>{
+  const uid=201;
+  await dispatch(uid,"/todo Docker文档");
+  await dispatch(uid,"/save https://example.org/Docker #Docker");
+  const full="X".repeat(2200)+"Docker精选";
+  await dispatch(uid,{text:full,forward_origin:{type:"user"}});
+  const page=await dispatch(uid,"/dashboard");
+  assert.match(page.text,/未完成共 1 项.*\n.*1 篇未读/);
+  const search=await dispatch(uid,"/find docker");
+  assert.match(search.text,/全部 3 条/);
+  assert.match(search.text,/Docker精选/);
+  const view=button(search,"hub:f:");
+  assert.match((await dispatch(202,view)).text,/失效/);
+  assert.match((await dispatch(202,"/find Docker")).text,/没有匹配/);
+  assert.match((await dispatch(uid,"/dashboard",-11)).text,/私聊/);
+  assert.match((await dispatch(uid,"/find Docker",-11)).text,/私聊/);
+  assert.match((await dispatch(uid,view,-11)).text,/私聊/);
+  const note=(await dispatch(uid,"/saved")).reply_markup.inline_keyboard[0][0].callback_data;
+  assert.equal((await dispatch(uid,"#"+note)).text,full);
+  await dispatch(uid,button(page,"hub:find"));
+  assert.match((await dispatch(uid,"Docker")).text,/全部 3 条/);
+});
+test("助理写操作需本人确认，防重复、超时和提前提醒",async()=>{
+  const uid=203;
+  const plan=await dispatch(uid,"记个待办 交周报");
+  const yes=button(plan,"hub:yes:");
+  assert.match((await dispatch(uid,"/todo")).text,/空的/);
+  assert.match((await dispatch(204,yes)).text,/失效/);
+  assert.match((await dispatch(uid,yes)).text,/已添加/);
+  assert.match((await dispatch(uid,yes)).text,/失效/);
+  assert.match((await dispatch(uid,"帮我看看今天还有什么没完成的事情")).text,/交周报/);
+  assert.match((await dispatch(uid,"明天下午三点提醒我开会，提前半小时通知我")).text,/14:30.*\n.*15:00/);
+  const expired=button(await dispatch(uid,"/assist 添加待办 过期"),"hub:yes:");
+  clock+=600001;
+  try{assert.match((await dispatch(uid,expired)).text,/失效/);}finally{clock=now;}
+  assert.match((await dispatch(uid,"每天早上八点给我推送杭州天气和科技新闻")).text,/08:00.*杭州.*科技/);
+});
+test("跨来源订阅、暂停恢复和取消确认、偏好设置",async()=>{
+  const uid=205;
+  await dispatch(uid,"/deal add 大米");
+  await dispatch(uid,"/fx add USD 7.30");
+  const list=await dispatch(uid,"/subs");
+  assert.match(list.text,/好价.*\n.*\n\n.*汇率/);
+  const pause=button(list,"hub:pause:fx");
+  assert.match((await dispatch(206,pause)).text,/失效/);
+  const stopped=await dispatch(uid,pause);
+  assert.match(stopped.text,/已暂停/);
+  assert.doesNotMatch((await dispatch(uid,button(stopped,"hub:resume:fx"))).text,/已暂停/);
+  const remove=await dispatch(uid,button(list,"hub:remove:deal"));
+  assert.match((await dispatch(uid,button(remove,"hub:yes:"))).text,/共 1 条/);
+  assert.match((await dispatch(uid,"/settings quiet 22:00-07:00")).text,/22:00-07:00/);
+  assert.match((await dispatch(uid,"/memory")).text,/已关闭/);
+  assert.match((await dispatch(uid,"/memory on")).text,/已开启/);
+  assert.match((await dispatch(uid,"/model demo2")).text,/当前模型 demo2/);
+  assert.match((await dispatch(uid,"/usage")).text,/暂无记录/);
+});
+test("备份与监控仅管理员可用，使用隔离数据库，简报关闭时必须选择",async()=>{
+  assert.match((await dispatch(207,"/backup now")).text,/仅管理员/);
+  assert.match((await dispatch(101,"/backup now")).text,/校验通过/);
+  assert.match((await dispatch(101,"/backup verify")).text,/校验通过/);
+  assert.match((await dispatch(207,"/monitor")).text,/仅管理员/);
+  assert.match((await dispatch(101,"/monitor")).text,/未开启/);
+  await dispatch(207,"#dgtAll");
+  const choice=await dispatch(207,"/digest off");
+  assert.match(choice.text,/如何处理/);
+  await dispatch(207,button(choice,"dgtS:stop:off"));
+  assert.match((await dispatch(207,"/digest")).text,/天气=关闭/);
+  assert.match((await dispatch(207,"/evening")).text,/明日提醒/);
+  assert.match((await dispatch(207,"/evening time 20:15")).text,/20:15/);
+});
+test("个人工具统计、只读提取、文件问答授权及查询源开关",async()=>{
+  const uid=208;
+  await dispatch(uid,"/bill 12.50 午饭");
+  await dispatch(uid,"/bill +100 退款");
+  assert.match((await dispatch(uid,"/bill")).text,/结余 87.50/);
+  await dispatch(uid,"/habit add 跑步");
+  await dispatch(uid,"/habit done 3");
+  assert.match((await dispatch(uid,"/habit done 3")).text,/连续 1 天/);
+  await dispatch(uid,"/countdown add 2027-01-17 考试");
+  assert.match((await dispatch(uid,"/countdown")).text,/还有 2 天/);
+  await dispatch(uid,"/checkin");
+  assert.match((await dispatch(uid,"/checkin")).text,/已经签到/);
+  assert.match((await dispatch(uid,"/timezone Europe/London")).text,/Europe\/London/);
+  assert.match((await dispatch(uid,"/price")).text,/暂未启用/);
+  assert.match((await dispatch(uid,"/express")).text,/暂未启用/);
+  fetchMock=async()=>new Response("正文内容");
+  await dispatch(uid,{document:{file_id:"demo",file_name:"abc.txt",file_size:20}});
+  fetchMock=null;
+  assert.match((await dispatch(uid,"/doc 1 原文")).text,/正文内容/);
+  assert.match((await dispatch(uid,"/doc 1")).text,/尚未配置/);
+  assert.match((await dispatch(uid,"/files abc")).text,/abc.txt/);
+  assert.match((await dispatch(uid,"/pomo 5")).text,/第 1 轮/);
+  assert.match((await dispatch(uid,"/pomo")).text,/剩余 5 分钟/);
+});
+
+
+test("同一用户新文件不受旧清空确认影响，点取消即作废",async()=>{
+  const uid=209;
+  fetchMock=async()=>new Response("mock");
+  const doc={document:{file_id:"mock",file_name:"sample.txt",file_size:4}};
+  await dispatch(uid,doc);
+  const clear=button(await dispatch(uid,"/files clear"),"library:clear:");
+  await dispatch(uid,doc);
+  assert.match((await dispatch(uid,clear)).text,/列表已变化/);
+  const again=button(await dispatch(uid,"/files clear"),"library:clear:");
+  await dispatch(uid,again.replace("clear","cancel"));
+  assert.match((await dispatch(uid,again)).text,/失效/);
+  assert.equal(json("files")[uid].length,2);
+  fetchMock=null;
+});
+
+test("天气临时失败走重试，暂停后的订阅不会再次触发",async()=>{
+  const uid=210;
+  const weather=async url=>url.includes("geocoding")
+    ? Response.json({results:[{name:"测试城市",latitude:1,longitude:2}]})
+    : Response.json({current:{apparent_temperature:22,temperature_2m:20},daily:{temperature_2m_max:[23],temperature_2m_min:[10],precipitation_probability_max:[40]}});
+  fetchMock=weather;
+  await dispatch(uid,"/subscribe 测试城市");
+  const next=Date.now()+2*86400000;
+  clock=next;
+  try {
+    fetchMock=async()=>{throw new Error("暂时中断");};
+    await jobs.get("weatherTick")();
+    assert.match((await dispatch(uid,"/subs")).text,/天气接口暂不可用/);
+    fetchMock=weather;
+    clock+=61000;
+    calls.length=0;
+    await jobs.get("processDeliveries")();
+    assert.ok(calls.some(c=>c.chat_id===uid&&c.text.includes("测试城市")));
+    await dispatch(uid,button(await dispatch(uid,"/subs"),"hub:pause:weather"));
+    clock+=86400000;
+    calls.length=0;
+    await jobs.get("weatherTick")();
+    assert.ok(!calls.some(c=>c.chat_id===uid));
+  } finally {clock=now;fetchMock=null;}
 });

@@ -1,8 +1,13 @@
 {
   "dependencies": {
     "@grammyjs/ratelimiter": "^1.2.1",
+    "@grammyjs/runner": "^2.0.3",
     "grammy": "^1.0.0",
     "https-proxy-agent": "^9.1.0",
+    "jpeg-js": "^0.4.4",
+    "jsqr": "^1.4.0",
+    "pngjs": "^7.0.0",
+    "qrcode": "^1.5.4",
     "socks-proxy-agent": "^10.1.0"
   },
   "description": "用 grammY 写的 Telegram 机器人（Docker 长轮询部署）",
@@ -15,6 +20,7 @@
   "scripts": {
     "start": "node bot.mjs",
     "test": "node --test",
+    "backup": "node scripts/backup.mjs",
     "migrate:json": "node scripts/migrate-json.mjs",
     "deploy:confirm": "node scripts/deploy-confirm.mjs"
   },

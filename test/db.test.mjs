@@ -26,7 +26,7 @@ test("初始化：空目录建表成功，重复打开幂等且数据保留", ()
   upsertUser(db1, 101);
   db1.close();
   const db2 = openDb(p); // 再次打开不重建
-  assert.equal(db2.prepare("SELECT COUNT(*) AS n FROM schema_migrations").get().n, 6);
+  assert.equal(db2.prepare("SELECT COUNT(*) AS n FROM schema_migrations").get().n, 7);
   const users = db2.prepare("SELECT user_id FROM users").all();
   assert.equal(users.length, 1);
   const versions = db2.prepare("SELECT version FROM schema_migrations WHERE version='v1-sqlite-subscriptions'").all();
@@ -204,7 +204,7 @@ test("v5 升级保留待发任务，预检不改表", () => {
   const sub = addSubscription(db, { userId: 101, chatId: 101, kind: "rss", target: "https://example.org" });
   D.enqueueDelivery(db, { subscriptionId: sub.id, chatId: 101, kind: "rss", eventKey: "old", payload: "legacy" });
   // 仅在临时测试库中还原 v5 表结构。
-  db.exec("DROP INDEX ix_digest_pending; ALTER TABLE deliveries DROP COLUMN digest_payload; DELETE FROM schema_migrations WHERE version='v6-digest-queue'");
+  db.exec("DROP INDEX ix_digest_pending; ALTER TABLE deliveries DROP COLUMN digest_payload; DROP TABLE workspace_state; DROP TABLE subscription_activity; DROP TABLE model_usage; DELETE FROM schema_migrations WHERE version IN ('v6-digest-queue','v7-workspace')");
   db.close();
   runMigrate(["--dry-run", "--dir", dir, "--db", dbp]);
   const old = new DatabaseSync(dbp, { readOnly: true });

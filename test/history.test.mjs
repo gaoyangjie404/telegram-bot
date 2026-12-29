@@ -184,8 +184,8 @@ test("认领与发送状态机：并发认领唯一；429 退避；重试上限 
   assert.equal(U.deliveryStats(db, "dep-X").uncertain, 1);
 });
 
-test("迁移版本：v1~v6 各执行一次", async () => {
+test("迁移版本：v1~v7 各执行一次", async () => {
   const db = await mk();
   const rows = db.prepare("SELECT version FROM schema_migrations ORDER BY rowid").all();
-  assert.deepEqual(rows.map((r) => r.version), ["v1-sqlite-subscriptions", "v2-private-chat-history", "v3-deploy-update-notices", "v4-data-hub", "v5-admin-audit", "v6-digest-queue"]);
+  assert.deepEqual(rows.map((r) => r.version), ["v1-sqlite-subscriptions", "v2-private-chat-history", "v3-deploy-update-notices", "v4-data-hub", "v5-admin-audit", "v6-digest-queue", "v7-workspace"]);
 });

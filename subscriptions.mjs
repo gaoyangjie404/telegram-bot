@@ -64,6 +64,7 @@ export function cancelSubscription(db, id, { ownerUserId = null, chatId = null }
   try {
     db.prepare("UPDATE subscriptions SET enabled = 0, cancelled_at = ?, updated_at = ? WHERE id = ? AND cancelled_at IS NULL").run(now, now, id);
     db.prepare("UPDATE deliveries SET status = 'cancelled', updated_at = ? WHERE subscription_id = ? AND status IN ('pending','retry')").run(now, id);
+    db.prepare("UPDATE deliveries SET digest_payload=NULL WHERE subscription_id=? AND digest_payload IS NOT NULL").run(id);
     db.exec("COMMIT");
     return row;
   } catch (e) {
@@ -77,7 +78,14 @@ export function setEnabled(db, id, enabled) {
   const row = db.prepare("SELECT * FROM subscriptions WHERE id = ? AND cancelled_at IS NULL").get(id);
   if (!row) return null;
   const now = Date.now();
-  db.prepare("UPDATE subscriptions SET enabled = ?, updated_at = ? WHERE id = ?").run(enabled ? 1 : 0, now, id);
-  if (!enabled) db.prepare("UPDATE deliveries SET status = 'cancelled', updated_at = ? WHERE subscription_id = ? AND status IN ('pending','retry')").run(now, id);
+  db.exec("BEGIN");
+  try {
+    db.prepare("UPDATE subscriptions SET enabled = ?, updated_at = ? WHERE id = ?").run(enabled ? 1 : 0, now, id);
+    if (!enabled) db.prepare("UPDATE deliveries SET status = 'cancelled', digest_payload = NULL, updated_at = ? WHERE subscription_id = ? AND status IN ('pending','retry')").run(now, id);
+    db.exec("COMMIT");
+  } catch(e) {
+    db.exec("ROLLBACK");
+    throw e;
+  }
   return row;
 }

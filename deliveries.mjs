@@ -42,6 +42,9 @@ export function digestItems(db, chatId, kind, limit = 5) {
 
 export function acknowledgeDigest(db, chatId, ids) {
   if (!ids.length) return;
+  db.prepare(`INSERT INTO subscription_activity(kind,sub_id,sent_at)
+    SELECT kind,subscription_id,? FROM deliveries WHERE chat_id=? AND id IN (${ids.map(()=>"?").join(",")})
+    ON CONFLICT(kind,sub_id) DO UPDATE SET sent_at=excluded.sent_at`).run(Date.now(),chatId,...ids);
   db.prepare(`UPDATE deliveries SET digest_payload=NULL WHERE chat_id=? AND id IN (${ids.map(() => "?").join(",")})`)
     .run(chatId, ...ids);
 }
@@ -76,7 +79,7 @@ export function queueFeed(db, sub, entries, mode) {
 }
 
 // 认领到期任务：条件 UPDATE 保证并发只认领一次
-export function claimDueDeliveries(db, { limit = 20, now = Date.now() } = {}) {
+export function claimDueDeliveries(db, { limit = 20, now = Date.now(), deferUntil = null } = {}) {
   const rows = db.prepare(
     `SELECT id, subscription_id, chat_id, kind, event_key, payload, attempt_count
      FROM deliveries WHERE status IN ('pending','retry') AND next_attempt_at <= ?
@@ -84,9 +87,15 @@ export function claimDueDeliveries(db, { limit = 20, now = Date.now() } = {}) {
   ).all(now, limit);
   const claimed = [];
   const rssPerChat = new Map();
+  const delivering = new Set();
   db.exec("BEGIN");
   try {
     for (const r of rows) {
+      const later = deferUntil?.(r, delivering.has(r.subscription_id));
+      if (later > now) {
+        db.prepare("UPDATE deliveries SET next_attempt_at=? WHERE id=? AND status IN ('pending','retry')").run(later, r.id);
+        continue;
+      }
       // 同聊天每批最多发送 5 条 RSS，其余留待下一批，不占失败重试次数。
       if (r.kind === "rss" && rssPerChat.get(r.chat_id) >= 5) continue;
       const res = db.prepare(
@@ -97,6 +106,7 @@ export function claimDueDeliveries(db, { limit = 20, now = Date.now() } = {}) {
       if (r.kind === "rss") rssPerChat.set(r.chat_id, (rssPerChat.get(r.chat_id) ?? 0) + 1);
       db.prepare("INSERT INTO delivery_attempts (delivery_id, attempt_no, started_at, outcome) VALUES (?, ?, ?, 'sending')")
         .run(r.id, r.attempt_count + 1, now);
+      delivering.add(r.subscription_id);
       claimed.push(r);
     }
     db.exec("COMMIT");
@@ -176,8 +186,8 @@ export function cleanup(db, { retentionMs = 90 * 24 * 3600_000, now = Date.now()
   db.exec("BEGIN");
   try {
     db.prepare(`DELETE FROM delivery_attempts WHERE delivery_id IN
-                (SELECT id FROM deliveries WHERE status IN ('sent','failed','cancelled','uncertain') AND updated_at < ?)`).run(cutoff);
-    db.prepare("DELETE FROM deliveries WHERE status IN ('sent','failed','cancelled','uncertain') AND updated_at < ?").run(cutoff);
+                (SELECT id FROM deliveries WHERE status IN ('sent','failed','cancelled','uncertain') AND digest_payload IS NULL AND updated_at < ?)`).run(cutoff);
+    db.prepare("DELETE FROM deliveries WHERE status IN ('sent','failed','cancelled','uncertain') AND digest_payload IS NULL AND updated_at < ?").run(cutoff);
     db.exec("COMMIT");
   } catch (e) {
     try { db.exec("ROLLBACK"); } catch {}

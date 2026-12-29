@@ -151,7 +151,7 @@ export async function readBounded(body, maxBytes) {
 }
 
 // 校验和连接使用同一批地址，保留原域名用于 Host 和 TLS。每次跳转单独校验。
-export async function safeFetchText(url, timeoutMs = 15_000, { lookup, get } = {}) {
+export async function safeFetchText(url, timeoutMs = 15_000, { lookup, get, onResponse } = {}) {
   for (let hop = 0; hop <= 3; hop++) {
     const { u, addrs } = await publicTarget(url, lookup);
     const request = get ?? (u.protocol === "https:" ? https.get : http.get);
@@ -165,6 +165,7 @@ export async function safeFetchText(url, timeoutMs = 15_000, { lookup, get } = {
         },
       }, resolve).on("error", reject);
     });
+    onResponse?.(u,res);
     if (res.statusCode >= 300 && res.statusCode < 400) {
       res.destroy();
       if (!res.headers.location) throw new Error("重定向缺少目标");

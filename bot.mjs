@@ -1,6 +1,17 @@
 import { Bot, InlineKeyboard, InputFile } from "grammy";
+import { run, sequentialize } from "@grammyjs/runner";
+import { aiContext, recordUsage, stateStore, quietUntil, draftCache, activity, onceAtATime } from "./workspace.mjs";
+import { setupDocuments } from "./documents.mjs";
+import { setupBriefing } from "./briefing.mjs";
+import { setupMonitor } from "./monitor.mjs";
+import { setupPersonal } from "./personal.mjs";
+import { setupTracking } from "./tracking.mjs";
+import { installHub } from "./hub.mjs";
+import { createBackup, listBackups, verifyBackup } from "./backup.mjs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import https from "node:https";
+import os from "node:os";
 import rateLimiterPkg from "@grammyjs/ratelimiter";
 const { limit: rateLimiter } = rateLimiterPkg.default ?? rateLimiterPkg;
 import { SocksProxyAgent } from "socks-proxy-agent";
@@ -29,8 +40,6 @@ import {
   normalizeUrl,
   extractLinks,
   extractArticle,
-  priceTick,
-  parsePrice,
   renderStatus,
   validateSnapshot,
   bjParts,
@@ -130,7 +139,7 @@ if (allowedRaw) {
   console.log(`已启用自用模式，仅允许用户：${allowedRaw}`);
 }
 
-const bot = new Bot(token, tgAgent ? { client: { baseFetchConfig: { agent: tgAgent, compress: true } } } : undefined);
+export const bot = new Bot(token, tgAgent ? { client: { baseFetchConfig: { agent: tgAgent, compress: true } } } : undefined);
 
 // 防刷屏限流：每分钟每用户最多 20 条
 bot.use(
@@ -184,17 +193,33 @@ bot.use(async (ctx, next) => {
   return next();
 });
 
-// 同一聊天内按顺序处理消息，避免并发写入共享文件
-const chatQueues = new Map();
-function enqueue(chatId, fn) {
-  const key = String(chatId);
-  const prev = chatQueues.get(key) ?? Promise.resolve();
-  const next = prev.catch(() => {}).then(fn);
-  chatQueues.set(key, next);
-  return next.finally(() => {
-    if (chatQueues.get(key) === next) chatQueues.delete(key);
+const store = stateStore(db);
+const prefs = uid => store.get(uid, "prefs");
+const updatePrefs = (uid, patch) => store.put(uid, "prefs", {...prefs(uid), ...patch});
+const drafts = draftCache();
+const bgError = e => logErr("后台任务失败",e,secrets);
+const notifyAdmins = text => Promise.all([...(adminSet ?? [])].map(uid=>bot.api.sendMessage(uid,text).catch(bgError)));
+function privateCommand(name, handler) {
+  bot.command(name,ctx=>isOwnPrivateChat(ctx) ? handler(ctx,ctx.match.trim()) : ctx.reply("请私聊机器人使用此功能。"));
+}
+function button(prefix, handler) {
+  bot.callbackQuery(new RegExp("^"+prefix+":(.+)$"), async ctx=>{
+    if(!isOwnPrivateChat(ctx)) return ctx.answerCallbackQuery({text:"请私聊机器人使用此功能。"});
+    await ctx.answerCallbackQuery().catch(()=>{});
+    return handler(ctx,ctx.match[1].split(":"));
   });
 }
+// 同一聊天全部命令、按钮和媒体串行，不同聊天并发。
+bot.use(sequentialize(ctx=>ctx.chat && String(ctx.chat.id)));
+bot.use((ctx,next)=>aiContext.run(ctx.from?.id,next));
+bot.use(async (ctx,next)=>{
+  try { await next(); }
+  catch(e) {
+    if (!e.persistence) throw e;
+    logErr("保存失败",e,secrets);
+    await ctx.reply("数据写入失败，请稍后重试。");
+  }
+});
 
 // ---------- 通用 HTTP：超时 + 状态码 + 大小限制 ----------
 const MAX_BODY = 5 * 1024 * 1024;
@@ -237,6 +262,13 @@ const helpText = [
   "",
   "▌🤖 AI",
   "/ai - AI 对话开关（开启后直接发文字）",
+  "/dashboard 工作台 · /assist 智能助理 · /find 全局搜索",
+  "/subs 统一订阅 · /settings 偏好 · /model 模型 · /usage 用量",
+  "/memory on 或 off 控制记忆 · /evening 晚报 · /digest options 晨报栏目",
+  "/bill 记账 · /habit 习惯 · /checkin 签到 · /countdown 倒计时",
+  "/timezone 时区 · /qr 二维码 · /doc 文件解析",
+  "/hotwatch 热点 · /price 价格 · /express 物流",
+  "/backup 备份 · /monitor 主动监控（仅管理员）",
   "/ask <问题> - 单次提问（回复消息可追问）",
   "/memory - AI 长期记忆（查看/删除/清空）",
   "/tr - 回复消息翻译 · /tr 日语 换语言",
@@ -282,6 +314,7 @@ const pendingCity = new Map();
 const pendingDeal = new Map();
 const pendingHist = new Map(); // 搜索等待状态（与城市/好价等待互斥）
 function setPending(map, ctx) {
+  if (isOwnPrivateChat(ctx)) hub.cancel(ctx.from.id);
   const key = `${ctx.chat.id}:${ctx.from?.id ?? 0}`;
   for (const m of [pendingCity, pendingDeal, pendingHist]) if (m !== map) m.delete(key);
   map.set(key, Date.now());
@@ -325,7 +358,7 @@ function pendingCheck(map, ctx) {
   if (!ts) return false;
   if (Date.now() - ts > PENDING_TTL) {
     map.delete(key);
-    ctx.reply("菜单等待已超时，请重新从菜单操作（也可用 /cancel）。");
+    ctx.reply("菜单等待已超时，请重新从菜单操作（也可用 /cancel）。").catch(bgError);
     return false;
   }
   map.delete(key);
@@ -339,8 +372,9 @@ function mainMenu(ctx) {
     .text("✅ 我的待办", "todo").text("🔖 稍后读", "readlater").row()
     .text("⏰ 提醒管理", "reminders").row()
     .text("❓ 全部命令", "help");
-  if (ctx.chat?.type === "private") kb.row().text("📜 聊天记录", "hist").text("🔔 通知设置", "updates:menu").row().text("🧠 AI 记忆", "mem").row().text("🧰 工具箱", "tools");
-  if (isAdminPrivate(ctx)) kb.row().text("🖥️ 服务器状态", "status");
+  if (isOwnPrivateChat(ctx)) kb.row().text("🏠 个人工作台","hub:home").text("📡 订阅管理","hub:subs:0").row()
+    .text("智能助理","hub:assist").text("全局搜索","hub:find").text("设置","hub:settings").row().text("📜 聊天记录", "hist").text("🔔 通知设置", "updates:menu").row().text("🧠 AI 记忆", "mem").row().text("🧰 工具箱", "tools");
+  if (isAdminPrivate(ctx)) kb.row().text("🖥️ 服务器状态", "status").text("备份和监控","tools:admin");
   return kb;
 }
 // 天气子菜单：按钮用稳定订阅 ID
@@ -370,7 +404,7 @@ bot.callbackQuery("addcity", async (ctx) => {
   await ctx.answerCallbackQuery();
   if (subCtx(ctx).isGroup) return ctx.reply("第一版只支持私聊创建个人订阅：请私聊我后发送城市名。");
   setPending(pendingCity, ctx);
-  ctx.reply("请直接发送城市名（如：杭州），我会查询并加入你的订阅（10 分钟内有效）。");
+  return ctx.reply("请直接发送城市名（如：杭州），我会查询并加入你的订阅（10 分钟内有效）。");
 });
 bot.callbackQuery("delcity", async (ctx) => {
   await ctx.answerCallbackQuery();
@@ -384,7 +418,7 @@ bot.callbackQuery("delcity", async (ctx) => {
   });
   if (subs.length % 2 === 1) kb.row();
   kb.text("« 返回", "wm");
-  ctx.reply("点要删除的城市：", { reply_markup: kb });
+  return ctx.reply("点要删除的城市：", { reply_markup: kb });
 });
 bot.callbackQuery(/^dc:(\d+)$/, async (ctx) => {
   await ctx.answerCallbackQuery();
@@ -393,7 +427,7 @@ bot.callbackQuery(/^dc:(\d+)$/, async (ctx) => {
   if (getSubscription(db, id)?.kind !== "weather") return ctx.reply("城市列表已变化，请重新打开菜单。");
   const gone = cancelSubscription(db, id, ownerCtxOf(ctx));
   if (!gone) return ctx.reply("该订阅不存在或不属于你（旧按钮请刷新菜单）。");
-  ctx.reply(`已删除「${gone.target}」`);
+  return ctx.reply(`已删除「${gone.target}」`);
 });
 
 bot.command("start", async (ctx) => {
@@ -407,8 +441,8 @@ bot.command("start", async (ctx) => {
 bot.command("help", (ctx) => ctx.reply(helpText, { reply_markup: mainMenu(ctx) }));
 bot.command("cancel", (ctx) => {
   const key = `${ctx.chat.id}:${ctx.from?.id ?? 0}`;
-  const had = pendingCity.delete(key) || pendingDeal.delete(key) || pendingHist.delete(key);
-  ctx.reply(had ? "已取消当前等待状态。" : "当前没有等待状态。");
+  const had = (isOwnPrivateChat(ctx) && hub.cancel(ctx.from.id)) || pendingCity.delete(key) || pendingDeal.delete(key) || pendingHist.delete(key);
+  return ctx.reply(had ? "已取消当前等待状态。" : "当前没有等待状态。");
 });
 
 bot.callbackQuery(/^w:(\d+)$/, async (ctx) => {
@@ -418,10 +452,10 @@ bot.callbackQuery(/^w:(\d+)$/, async (ctx) => {
   if (!city) return ctx.reply("城市列表已变化，请重新打开菜单。");
   try {
     const w = await fetchWeather(city);
-    if (!w) return ctx.reply(`没找到城市「${city}」`);
-    ctx.reply(`<pre>${w.text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</pre>`, { parse_mode: "HTML" });
+    if (!w) return await ctx.reply(`没找到城市「${city}」`);
+    return ctx.reply(`<pre>${w.text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</pre>`, { parse_mode: "HTML" });
   } catch {
-    ctx.reply("天气查询失败，稍后再试。");
+    return ctx.reply("天气查询失败，稍后再试。");
   }
 });
 // 知乎热榜：官方 API（RSS 已被知乎风控返回空 body，改用 api.zhihu.com）
@@ -546,7 +580,7 @@ bot.callbackQuery("zhihudaily", async (ctx) => {
     const items = await fetchZhihuHot();
     await ctx.editMessageText(["📰 知乎热榜：", ...items.map((x, i) => `${i + 1}. ${x.title}`)].join("\n"), { reply_markup: hotMenuKb() }).catch(() => {});
   } catch {
-    ctx.reply("知乎日报获取失败，稍后再试。", { reply_markup: hotMenuKb() });
+    return ctx.reply("知乎日报获取失败，稍后再试。", { reply_markup: hotMenuKb() });
   }
 });
 bot.command("hot", async (ctx) => {
@@ -572,7 +606,7 @@ bot.callbackQuery("ai", async (ctx) => {
 });
 bot.callbackQuery("help", async (ctx) => {
   await ctx.answerCallbackQuery();
-  ctx.reply(helpText, { reply_markup: mainMenu(ctx) });
+  return ctx.reply(helpText, { reply_markup: mainMenu(ctx) });
 });
 bot.callbackQuery("todo", async (ctx) => {
   await ctx.answerCallbackQuery();
@@ -581,16 +615,16 @@ bot.callbackQuery("todo", async (ctx) => {
 bot.command("news", async (ctx) => {
   try {
     const items = await fetchZhihuHot();
-    ctx.reply(["📰 知乎热榜：", ...items.map((x, i) => `${i + 1}. ${x.title}\n   ${x.url}`)].join("\n"));
+    return ctx.reply(["📰 知乎热榜：", ...items.map((x, i) => `${i + 1}. ${x.title}\n   ${x.url}`)].join("\n"));
   } catch (e) {
     logErr("news 出错", e);
-    ctx.reply("新闻获取失败，稍后再试。");
+    return ctx.reply("新闻获取失败，稍后再试。");
   }
 });
 bot.command("ping", (ctx) => ctx.reply("pong"));
 bot.command("time", (ctx) => {
   const now = new Date().toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" });
-  ctx.reply(`北京时间：${now}`);
+  return ctx.reply(`北京时间：${now}`);
 });
 
 // ---------- 天气订阅（SQLite，按用户隔离；群共享为旧记录，需管理员管理） ----------
@@ -633,6 +667,8 @@ async function fetchWeather(city) {
       `${pad("日出")} ${hm(d.sunrise?.[0])}`,
       `${pad("日落")} ${hm(d.sunset?.[0])}`,
     ].join("\n"),
+    clothing: (c.apparent_temperature<8?"建议穿厚外套":c.apparent_temperature<20?"建议带薄外套":"宜穿轻便衣物")+
+      (d.precipitation_probability_max[0]>=50?"，出门带伞":""),
   };
 }
 bot.command("weather", async (ctx) => {
@@ -640,36 +676,38 @@ bot.command("weather", async (ctx) => {
   if (!city) return ctx.reply("用法：/weather 北京");
   try {
     const w = await fetchWeather(city);
-    if (!w) return ctx.reply(`没找到城市「${city}」`);
-    ctx.reply(`<pre>${w.text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</pre>`, { parse_mode: "HTML" });
+    if (!w) return await ctx.reply(`没找到城市「${city}」`);
+    return ctx.reply(`<pre>${w.text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</pre>`, { parse_mode: "HTML" });
   } catch (e) {
     logErr("weather 出错", e);
-    ctx.reply("天气查询失败，稍后再试。");
+    return ctx.reply("天气查询失败，稍后再试。");
   }
 });
 // 北京时间今天 08:00 的时间戳
-function bjEightStampOf(now = new Date()) {
+function bjEightStampOf(now = new Date(Date.now())) {
   const bj = new Date(now.getTime() + 8 * 3600_000);
   return Date.parse(`${bj.toISOString().slice(0, 10)}T08:00:00+08:00`);
 }
 async function subscribeCity(ctx, city) {
-  const w = await fetchWeather(city).catch(() => null);
+  let w;
+  try { w=await fetchWeather(city); } catch { await ctx.reply("天气接口暂不可用，请稍后重试。"); return false; }
   if (!w) {
-    ctx.reply(`没找到城市「${city}」，请确认名字后重试。`);
+    await ctx.reply(`没找到城市「${city}」，请确认名字后重试。`);
     return false;
   }
   const { isGroup, ownerUserId, chatId } = subCtx(ctx);
   if (isGroup) {
-    ctx.reply("第一版只支持在私聊里创建个人订阅：请私聊我（打开我的资料页 → 发送消息）再 /subscribe。");
+    await ctx.reply("第一版只支持在私聊里创建个人订阅：请私聊我（打开我的资料页 → 发送消息）再 /subscribe。");
     return false;
   }
   upsertUser(db, ownerUserId);
   // 当天 08:00 前创建可参加当天推送；之后从次日开始
   const firstDue = Date.now() < bjEightStampOf() ? bjEightStampOf() : bjEightStampOf() + 24 * 3600_000;
   const { id, existed } = addSubscription(db, { userId: ownerUserId, chatId, kind: "weather", target: city, firstDueAt: firstDue });
-  if (existed) return ctx.reply(`「${city}」已经在你的订阅里了。`), false;
+  activity(db,"weather",id);
+  if (existed) {await ctx.reply(`「${city}」已经在你的订阅里了，请在 /subs 查看是否暂停。`); return false;}
   const list = weatherCities(chatId).map((s) => s.target);
-  ctx.reply(`✅ 已添加「${city}」。当前订阅：${list.join("、")}（每天 8:00 推送）`);
+  await ctx.reply(`✅ 已添加「${city}」。当前订阅：${list.join("、")}（每天 8:00 推送）`);
   return true;
 }
 bot.command("subscribe", async (ctx) => {
@@ -682,11 +720,11 @@ bot.command("unsubscribe", async (ctx) => {
   if (isGroup && !(await isGroupAdmin(ctx))) return ctx.reply("只有群管理员才能管理本群的共享订阅。");
   const subs = listSubscriptions(db, { chatId: ctx.chat.id, kind: "weather" });
   for (const s of subs) cancelSubscription(db, s.id, ownerCtxOf(ctx));
-  ctx.reply(subs.length ? "已取消全部天气订阅（历史记录保留）。" : "还没有天气订阅。");
+  return ctx.reply(subs.length ? "已取消全部天气订阅（历史记录保留）。" : "还没有天气订阅。");
 });
 bot.command("mysubs", (ctx) => {
   const list = weatherCities(ctx.chat.id);
-  ctx.reply(list.length ? `当前订阅：${list.map((s) => s.target).join("、")}（每天 8:00）` : "还没有订阅，发 /subscribe 城市 或用 /start 菜单添加。");
+  return ctx.reply(list.length ? `当前订阅：${list.map((s) => s.target).join("、")}（每天 8:00）` : "还没有订阅，发 /subscribe 城市 或用 /start 菜单添加。");
 });
 
 // ---------- 推送队列：天气/RSS/好价统一入队与发送（deliveries 表防重 + 重试） ----------
@@ -698,11 +736,16 @@ function tgErrCode(e) {
   return "UNKNOWN";
 }
 // 通用发送包装：成功 markSent；可重试 markRetry；永久失败 markFinal + 取消该订阅其余待发
+function activeDelivery(d){
+  if(getSubscription(db,d.subscription_id)?.enabled) return true;
+  D.markFinal(db,d.id,"cancelled","INACTIVE");
+  return false;
+}
 async function deliverOne(d, sendFn) {
+  if(!activeDelivery(d)) return false;
+  let message;
   try {
-    const message = await sendFn(d);
-    D.markSent(db, d.id, { msgId: message.message_id });
-    return true;
+    message = await sendFn(d);
   } catch (e) {
     const code = tgErrCode(e);
     if (code === "TG_FORBIDDEN") {
@@ -714,19 +757,29 @@ async function deliverOne(d, sendFn) {
     }
     return false;
   }
+  D.markSent(db,d.id,{msgId:message.message_id});
+  activity(db,d.kind,d.subscription_id,"sent");
+  return true;
 }
 let procRunning = false;
 async function processDeliveries() {
   if (procRunning) return;
   procRunning = true;
   try {
-    const claimed = D.claimDueDeliveries(db, { limit: 30 });
+    const claimed = D.claimDueDeliveries(db, { limit: 30, deferUntil:(d,duplicate)=>defer(d.chat_id,d.kind,d.subscription_id,duplicate && d.kind==="deal") });
     // 天气：同一城市共享一次抓取
     const cityCache = new Map();
     for (const d of claimed.filter((x) => x.kind === "weather")) {
       const city = d.payload || "";
-      if (!cityCache.has(city)) cityCache.set(city, fetchWeather(city).catch(() => null));
-      const w = await cityCache.get(city);
+      if (!cityCache.has(city)) cityCache.set(city, fetchWeather(city));
+      let w;
+      try { w = await cityCache.get(city); }
+      catch {
+        D.markRetry(db,d.id,{errorCode:"WEATHER_UNAVAILABLE"});
+        activity(db,"weather",d.subscription_id,"天气接口暂不可用");
+        continue;
+      }
+      activity(db,"weather",d.subscription_id,w?"ok":"城市不存在");
       if (!w) { D.markFinal(db, d.id, "failed", "NO_CITY"); continue; }
       const card = `<pre>${w.text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</pre>`;
       await deliverOne(d, () => bot.api.sendMessage(d.chat_id, card, { parse_mode: "HTML" }));
@@ -745,7 +798,9 @@ async function processDeliveries() {
       if (!byChat.has(d.chat_id)) byChat.set(d.chat_id, []);
       byChat.get(d.chat_id).push(d);
     }
-    for (const [chatId, batch] of byChat) {
+    for (const [chatId, rows] of byChat) {
+      const batch=rows.filter(activeDelivery);
+      if(!batch.length) continue;
       let body;
       try {
         body = batch.map((d) => {
@@ -755,12 +810,20 @@ async function processDeliveries() {
       } catch { body = null; }
       if (!body) { for (const d of batch) D.markFinal(db, d.id, "failed", "BAD_PAYLOAD"); }
       else {
+        let m;
         try {
-          const m = await bot.api.sendMessage(chatId, `📡 RSS 更新：\n${body}`);
-          for (const d of batch) D.markSent(db, d.id, { msgId: m.message_id });
-        } catch (e) {
-          const code = tgErrCode(e);
-          for (const d of batch) D.markRetry(db, d.id, { errorCode: code });
+          m=await bot.api.sendMessage(chatId,`📡 RSS 更新：\n${body}`);
+        } catch(e) {
+          const code=tgErrCode(e);
+          for(const d of batch) {
+            if(code==="TG_FORBIDDEN") D.markFinal(db,d.id,"failed",code);
+            else D.markRetry(db,d.id,{errorCode:code});
+          }
+          continue;
+        }
+        for(const d of batch) {
+          D.markSent(db,d.id,{msgId:m.message_id});
+          activity(db,d.kind,d.subscription_id,"sent");
         }
       }
     }
@@ -788,22 +851,22 @@ async function pushDaily(now = new Date()) {
       D.enqueueDelivery(db, { subscriptionId: s.id, chatId: s.chat_id, kind: "weather", eventKey: D.weatherEventKey(day, s.target), payload: s.target });
     }
     await processDeliveries();
+    return true;
   } catch (e) {
     logErr("pushDaily 出错", e);
   } finally {
     pushRunning = false;
   }
 }
-// 每分钟检查：北京时间 8:00 后 1 分钟内触发
-setInterval(() => {
-  const bj = new Date(Date.now() + 8 * 3600_000);
-  if (bj.getUTCHours() === 8 && bj.getUTCMinutes() < 1) pushDaily();
-}, 60_000);
-// 启动补跑：8:00 后启动时补发当天未成功的项目（按日记录防重复）
-{
-  const bj = new Date(Date.now() + 8 * 3600_000);
-  if (bj.getUTCHours() >= 8) setTimeout(() => pushDaily(), 15_000);
+// 定时器可能错过整点，按北京日期补跑，数据库负责跨重启去重。
+let weatherDay;
+async function weatherTick(){
+  const now=Date.now(),p=bjParts(now);
+  if(p.h<8 || weatherDay===p.date || pushRunning) return;
+  if(await pushDaily(new Date(now))) weatherDay=p.date;
 }
+setInterval(weatherTick,60000);
+setTimeout(weatherTick,15000);
 
 // ---------- 提醒（持久化 + 重复规则 + 扫描式调度） ----------
 let reminders = loadJsonFile(REM_FILE, { nextId: 1, items: [] });
@@ -814,6 +877,7 @@ function saveReminders() {
     return true;
   } catch (e) {
     logErr("保存提醒失败", e);
+    Object.assign(reminders,loadJsonFile(REM_FILE,{nextId:1,items:[]}));
     return false;
   }
 }
@@ -861,7 +925,7 @@ async function scanReminders() {
         item.nextRetry = now + Math.min(60_000 * 2 ** (n - 1), 3600_000);
         logErr(`提醒发送失败（第 ${n} 次，退避重试）`, e);
       }
-      saveReminders();
+      if(!saveReminders()) break;
     }
   } finally {
     reminderRunning = false;
@@ -935,7 +999,6 @@ function createReminder(ctx, fields, msg) {
     reminders.items.push(item);
   }
   if (!saveReminders()) {
-    reminders.items.splice(-batch.length);
     return ctx.reply("创建失败：保存数据出错。");
   }
   return ctx.reply(msg);
@@ -966,7 +1029,7 @@ bot.callbackQuery(/^rdc:(\d+)$/, async (ctx) => {
   if (!item || item.done) return ctx.reply("提醒已不存在或已完成，按钮已失效。");
   item.done = true;
   item.cancelled = true;
-  saveReminders();
+  if(!saveReminders()) return ctx.reply("保存提醒失败，请稍后再试。");
   return ctx.reply(`已取消提醒：${item.text}（旧按钮不会再恢复它）`);
 });
 bot.callbackQuery(/^rs:(\d+)$/, async (ctx) => {
@@ -975,7 +1038,7 @@ bot.callbackQuery(/^rs:(\d+)$/, async (ctx) => {
   if (!item?.repeat || item.done) return ctx.reply("重复提醒已不存在。");
   item.repeat = null;
   item.done = true;
-  saveReminders();
+  if(!saveReminders()) return ctx.reply("保存提醒失败，请稍后再试。");
   return ctx.reply("已停止重复，本次之后不再触发。");
 });
 bot.callbackQuery(/^rp:(\d+):(\d+):(10|60)$/, async (ctx) => {
@@ -991,18 +1054,18 @@ bot.callbackQuery(/^rp:(\d+):(\d+):(10|60)$/, async (ctx) => {
   if (item.repeat) return createReminder(ctx, { nextAt, text: item.text }, `已延后 ${mins} 分钟：${item.text}`);
   item.done = false;
   item.nextAt = nextAt;
-  saveReminders();
+  if(!saveReminders()) return ctx.reply("保存提醒失败，请稍后再试。");
   return ctx.reply(`已延后 ${mins} 分钟：${item.text}`);
 });
 
 // ---------- 更多消息类型 ----------
-bot.on("message:video", (ctx) => enqueue(ctx.chat.id, () => fileSave(ctx, ctx.message.video)));
-bot.on("message:animation", (ctx) => enqueue(ctx.chat.id, () => fileSave(ctx, { ...ctx.message.animation, file_name: ctx.message.animation.file_name ?? `gif_${Date.now()}.mp4` })));
-bot.on("message:document", (ctx) => enqueue(ctx.chat.id, () => fileSave(ctx, ctx.message.document)));
+bot.on("message:video", (ctx) => fileSave(ctx, ctx.message.video));
+bot.on("message:animation", (ctx) => fileSave(ctx, { ...ctx.message.animation, file_name: ctx.message.animation.file_name ?? `gif_${Date.now()}.mp4` }));
+bot.on("message:document", (ctx) => fileSave(ctx, ctx.message.document));
 bot.on("message:sticker", (ctx) => ctx.reply(`收到贴纸 ${ctx.message.sticker.emoji ?? "🙂"}`));
 bot.on("message:location", (ctx) => {
   const l = ctx.message.location;
-  ctx.reply(`收到位置：${l.latitude}, ${l.longitude}`);
+  return ctx.reply(`收到位置：${l.latitude}, ${l.longitude}`);
 });
 bot.on("edited_message", (ctx) =>
   ctx.reply("看到你改了消息（不会重新处理原内容）").catch(() => {}),
@@ -1012,6 +1075,12 @@ bot.on("edited_message", (ctx) =>
 const LLM_BASE = process.env.LLM_BASE_URL?.replace(/\/$/, "");
 const LLM_KEY = process.env.LLM_API_KEY;
 const LLM_MODEL = process.env.LLM_MODEL || "xing4.1-preview";
+const models = [...new Set([LLM_MODEL,...(process.env.LLM_MODELS||"").split(",").map(m=>m.trim()).filter(Boolean)])].slice(0,20);
+const modelOf = uid => {
+  const selected = uid && prefs(uid).model;
+  return models.includes(selected) ? selected : LLM_MODEL;
+};
+const rates = JSON.parse(process.env.LLM_RATES || "{}");
 // AI 状态按 聊天+用户 隔离；私聊自动迁移旧 chatId 键
 const aiState = loadJsonFile(AI_FILE, {});
 const AI_SYSTEM =
@@ -1035,12 +1104,17 @@ function aiOf(ctx) {
   if (!aiState[k]) aiState[k] = { enabled: false, history: [] };
   return aiState[k];
 }
+function rollbackJson(file,obj,e) {
+  const original=loadJsonFile(file,file===DIGEST_FILE?{settings:{},dealQ:{}}:{});
+  for(const key of Object.keys(obj)) delete obj[key];
+  Object.assign(obj,original);
+  e.persistence=true;
+  throw e;
+}
 function saveAiState() {
   try {
     saveJsonFile(AI_FILE, aiState);
-  } catch (e) {
-    logErr("保存 AI 状态失败", e);
-  }
+  } catch (e) { rollbackJson(AI_FILE,aiState,e); }
 }
 function toggleAI(ctx) {
   const s = aiOf(ctx);
@@ -1052,22 +1126,24 @@ function toggleAI(ctx) {
   } else {
     s.enabled = true;
     saveAiState();
-    ctx.reply(
-      `🤖 AI 聊天模式已开启（模型：${LLM_MODEL}）。\n现在直接发文字就是和 AI 对话，上下文连续。再发 /ai 关闭。`,
+    return ctx.reply(
+      `🤖 AI 聊天模式已开启（模型：${modelOf(ctx.from.id)}）。\n现在直接发文字就是和 AI 对话，上下文连续。再发 /ai 关闭。`,
     );
   }
 }
-async function chatAI(messages) {
+async function chatAI(messages, uid = aiContext.getStore()) {
+  const model = modelOf(uid);
   if (!LLM_BASE || !LLM_KEY) throw new Error("NOT_CONFIGURED");
   const r = await httpJson(
     `${LLM_BASE}/chat/completions`,
     {
       method: "POST",
       headers: { Authorization: `Bearer ${LLM_KEY}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ model: LLM_MODEL, messages }),
+      body: JSON.stringify({ model, messages }),
     },
     120_000,
   );
+  recordUsage(db,uid,model,r?.usage);
   const msg = r?.choices?.[0]?.message;
   const text = (msg?.content || "").trim();
   if (!text) throw new Error("AI 返回为空");
@@ -1078,6 +1154,8 @@ bot.command("ask", async (ctx) => {
   // 回复文章摘要消息：仅基于所选文章回答（独立于普通 AI 历史）
   const reply = ctx.message?.reply_to_message;
   if (reply) {
+    const follow=documents.follow(ctx,reply.message_id,ctx.match.trim());
+    if(follow) return follow;
     const ref = summaryMap?.[`${rlKey(ctx)}:${reply.message_id}`];
     if (ref) {
       const cached = articleCache.get(ref.token);
@@ -1113,7 +1191,7 @@ bot.command("ask", async (ctx) => {
     await archiveTurn(ctx, "ask", q, answer, ctx.message.message_id);
   } catch (e) {
     logErr("ask 出错", e, secrets);
-    ctx.reply("AI 调用失败，稍后再试。");
+    return ctx.reply("AI 调用失败，稍后再试。");
   }
 });
 
@@ -1156,11 +1234,10 @@ function saveTodos() {
   try {
     saveJsonFile(TODO_FILE, todos);
   } catch (e) {
-    logErr("保存待办失败", e);
-    throw e;
+    rollbackJson(TODO_FILE,todos,e);
   }
 }
-const TODO_PAGE = 15;
+const TODO_PAGE = 8;
 function todoKeyboard(ctx, page = 0) {
   const list = todosOf(ctx);
   if (!list.length) return undefined;
@@ -1186,7 +1263,7 @@ function todoLines(list) {
     if (t.dueDate) {
       due = t.dueDate < today ? ` 📅⏰已逾期(${t.dueDate})` : ` 📅${t.dueDate}`;
     }
-    return `${t.done ? "✅" : "⬜"} ${i + 1}. ${t.text}${due}`;
+    return `${t.done ? "✅" : "⬜"} ${i + 1}. ${t.text.slice(0,180)}${t.text.length>180?"…":""}${due}`;
   });
 }
 function isValidDate(s) {
@@ -1198,7 +1275,7 @@ function showTodo(ctx, page = 0) {
   const list = todosOf(ctx);
   if (!list.length) return ctx.reply("待办清单是空的。加一条：/todo 买牛奶");
   const lines = todoLines(list).slice(page * TODO_PAGE, (page + 1) * TODO_PAGE);
-  ctx.reply(["📋 我的待办：", ...lines, "", "点按钮切换完成状态"].join("\n"), {
+  return ctx.reply(["📋 我的待办：", ...lines, "", "点按钮切换完成状态"].join("\n"), {
     reply_markup: todoKeyboard(ctx, page),
   });
 }
@@ -1215,7 +1292,6 @@ bot.command("todo", (ctx) => {
     try {
       saveTodos();
     } catch (e) {
-      list.pop();
       return ctx.reply("保存失败：数据写入出错。");
     }
     return ctx.reply(`✅ 已保存为待办（第 ${list.length} 条）：${text.slice(0, 80)}\n设置截止日期：/todo due ${list.length} 2027-01-15`);
@@ -1240,7 +1316,7 @@ bot.command("todo", (ctx) => {
     const i = Number(doneMatch[2]) - 1;
     if (i < 0 || i >= list.length) return ctx.reply("编号不存在");
     if (doneMatch[1] === "del") list.splice(i, 1);
-    else list[i].done = true;
+    else { list[i].done = true; list[i].doneAt=Date.now(); }
     saveTodos();
     return showTodo(ctx);
   }
@@ -1249,7 +1325,7 @@ bot.command("todo", (ctx) => {
     saveTodos();
     return showTodo(ctx);
   }
-  list.push({ id: `t${todoIdCounter++}`, text: arg, done: false });
+  list.push({ id: `t${todoIdCounter++}`, text: arg, done: false, createdAt:Date.now() });
   saveTodos();
   showTodo(ctx);
 });
@@ -1272,6 +1348,7 @@ bot.callbackQuery(/^td:(.+)$/, async (ctx) => {
     const item = list.find((t) => t.id === arg); // 稳定 ID：旧按钮不会误改其他任务
     if (!item) return ctx.reply("列表已更新，按钮已失效，请重新 /todo 刷新。");
     item.done = !item.done;
+    item.doneAt=item.done?Date.now():null;
   }
   saveTodos();
   const cur = todosOf(ctx);
@@ -1281,7 +1358,7 @@ bot.callbackQuery(/^td:(.+)$/, async (ctx) => {
       { reply_markup: todoKeyboard(ctx, 0) },
     ).catch(() => showTodo(ctx));
   } else {
-    ctx.reply("待办清单清空了 🎉");
+    return ctx.reply("待办清单清空了 🎉");
   }
 });
 
@@ -1312,14 +1389,14 @@ bot.command("search", async (ctx) => {
   await ctx.reply("搜索中…");
   try {
     const results = await webSearch(q);
-    ctx.reply(
+    return ctx.reply(
       results.length
         ? ["🔎 搜索结果：", ...results.map((r, i) => `${i + 1}. ${r}`)].join("\n")
         : "没搜到结果。",
     );
   } catch (e) {
     logErr("search 出错", e);
-    ctx.reply("搜索失败，稍后再试。");
+    return ctx.reply("搜索失败，稍后再试。");
   }
 });
 bot.callbackQuery("web", async (ctx) => {
@@ -1327,7 +1404,7 @@ bot.callbackQuery("web", async (ctx) => {
   const s = aiOf(ctx);
   s.web = !s.web;
   saveAiState();
-  ctx.reply(
+  return ctx.reply(
     s.web
       ? "🔎 AI 联网已开启：AI 对话前会先搜索资料再回答（需要先开 AI 模式）"
       : "AI 联网已关闭。",
@@ -1368,7 +1445,7 @@ bot.command("rss", async (ctx) => {
     if (!gone) return ctx.reply("该订阅不存在或不属于你。");
     return ctx.reply(`已删除：${gone.name ?? gone.target}（历史记录保留）`);
   }
-  ctx.reply("用法：/rss add <RSS链接> [名称] 或 /rss del 编号");
+  return ctx.reply("用法：/rss add <RSS链接> [名称] 或 /rss del 编号");
 });
 let rssRunning = false;
 async function checkRss() {
@@ -1389,11 +1466,12 @@ async function checkRss() {
         entries = parseFeed(xml);
         if (!entries.length) throw new Error("源中无有效条目");
       } catch (e) {
-        for (const sub of subList) logErr(`RSS 检查失败（订阅 #${sub.id}）`, e);
+        for (const sub of subList) { activity(db,"rss",sub.id,"获取或解析订阅源失败"); logErr(`RSS 检查失败（订阅 #${sub.id}）`, e); }
         continue;
       }
       for (const sub of subList) {
         try {
+          activity(db,"rss",sub.id);
           D.queueFeed(db, sub, entries, digestSection(sub.chat_id, "rss"));
         } catch (e) {
           logErr(`RSS 检查失败（订阅 #${sub.id}）`, e);
@@ -1436,7 +1514,7 @@ bot.callbackQuery("dealdel", async (ctx) => {
   });
   if (list.length % 2 === 1) kb.row();
   kb.text("« 返回", "deal");
-  ctx.reply("点要删除的订阅：", { reply_markup: kb });
+  return ctx.reply("点要删除的订阅：", { reply_markup: kb });
 });
 bot.callbackQuery(/^ddeal:(\d+)$/, async (ctx) => {
   await ctx.answerCallbackQuery();
@@ -1444,12 +1522,12 @@ bot.callbackQuery(/^ddeal:(\d+)$/, async (ctx) => {
   if (getSubscription(db, Number(ctx.match[1]))?.kind !== "deal") return ctx.reply("好价列表已变化，请重新打开菜单。");
   const gone = cancelSubscription(db, Number(ctx.match[1]), ownerCtxOf(ctx));
   if (!gone) return ctx.reply("该订阅不存在或不属于你（列表可能已更新，请重新打开菜单）。");
-  ctx.reply(`已删除：${gone.target}${gone.mall ? `（${gone.mall}）` : ""}（历史记录保留）`);
+  return ctx.reply(`已删除：${gone.target}${gone.mall ? `（${gone.mall}）` : ""}（历史记录保留）`);
 });
 bot.callbackQuery("dealadd", async (ctx) => {
   await ctx.answerCallbackQuery();
   setPending(pendingDeal, ctx);
-  ctx.reply("请发送：关键词 商城（商城可省略，如：耳机 京东 或 只发 耳机）");
+  return ctx.reply("请发送：关键词 商城（商城可省略，如：耳机 京东 或 只发 耳机）");
 });
 async function fetchDeals(pages = 3) {
   const rows = [];
@@ -1464,6 +1542,7 @@ async function fetchDeals(pages = 3) {
       rows.push(...list);
     } catch (e) {
       logErr("抓取好价失败", e);
+      if (!rows.length) throw e;
       break;
     }
   }
@@ -1547,16 +1626,17 @@ bot.command("deal", async (ctx) => {
   if (find) {
     const kw = find[1];
     return ctx.reply("搜索中…").then(async () => {
-      const rows = await fetchDeals(5);
+      const rows = await fetchDeals(5).catch(()=>null);
+      if (!rows) return ctx.reply("好价源暂不可用，请稍后再试。");
       const hits = rows.filter((r) => (r.article_title ?? "").includes(kw)).slice(0, 5);
-      ctx.reply(
+      return ctx.reply(
         hits.length
           ? [`🛒 「${kw}」最近的全平台好价：`, ...hits.map(dealLine)].join("\n\n")
           : `最近好价流里没搜到「${kw}」，可以 /deal add ${kw} 持续盯梢。`,
       );
     });
   }
-  ctx.reply("用法：/deal add <关键词> [商城] / find <关键词> / del 编号");
+  return ctx.reply("用法：/deal add <关键词> [商城] / find <关键词> / del 编号");
 });
 let dealRunning = false;
 async function checkDeals() {
@@ -1565,7 +1645,9 @@ async function checkDeals() {
   if (dealRunning) return; // 上一轮未结束，跳过本轮
   dealRunning = true;
   try {
-    const rows = await fetchDeals(3);
+    const rows = await fetchDeals(3).catch(()=>null);
+    for (const rule of rules) activity(db,"deal",rule.id,rows?"ok":"好价接口不可用");
+    if (!rows) return;
     if (!rows.length) return;
     for (const rule of rules) {
       const hits = rows.filter((r) => matchDeal(r, rule.target, rule.mall) && dealKeywordsOk(r, rule));
@@ -1624,6 +1706,7 @@ async function geminiChat(parts) {
   );
   const r = await res.json().catch(() => null);
   if (!res.ok) throw new Error(r?.error?.message ?? `HTTP ${res.status}`);
+  recordUsage(db,aiContext.getStore(),GEMINI_MODEL,r?.usageMetadata);
   const text = r?.candidates?.[0]?.content?.parts?.map((p) => p.text ?? "").join("").trim();
   if (!text) throw new Error("Gemini 返回为空");
   return text;
@@ -1632,12 +1715,19 @@ const MAX_MEDIA = 20 * 1024 * 1024;
 async function downloadTgFile(ctx, fileId) {
   const file = await ctx.api.getFile(fileId);
   const url = `https://api.telegram.org/file/bot${token}/${file.file_path}`;
-  const res = await fetchRes(url, tgAgent ? { agent: tgAgent } : {}, 30_000);
+  if (tgAgent) {
+    const stream=await new Promise((resolve,reject)=>{
+      https.get(url,{agent:tgAgent,signal:AbortSignal.timeout(30000)},resolve).on("error",reject);
+    });
+    if(stream.statusCode!==200){stream.destroy();throw new Error("文件下载失败 HTTP "+stream.statusCode);}
+    return readBounded(stream,MAX_MEDIA);
+  }
+  const res = await fetchRes(url, {}, 30_000);
   if (!res.ok) throw new Error(`文件下载失败 HTTP ${res.status}`);
   return readBounded(res.body, MAX_MEDIA);
 }
 async function ocrImage(buf) {
-  const tmp = `/tmp/img_${Date.now()}_${process.pid}.png`;
+  const tmp = path.join(os.tmpdir(),"img_"+randomUUID()+".png");
   try {
     fs.writeFileSync(tmp, buf);
     const { stdout } = await execFileAsync("tesseract", [tmp, "stdout", "-l", "chi_sim+eng"], {
@@ -1727,9 +1817,9 @@ bot.callbackQuery(/^files:photo:(.+)$/, async (ctx) => {
   }
   photoDrafts.delete(ctx.match[1]);
   await ctx.answerCallbackQuery();
-  return enqueue(ctx.chat.id, () => fileSave(ctx, { ...draft.photo, file_name: `photo_${draft.ts}.jpg` }));
+  return fileSave(ctx, { ...draft.photo, file_name: `photo_${draft.ts}.jpg` });
 });
-bot.on("message:photo", (ctx) => enqueue(ctx.chat.id, () => handlePhoto(ctx)));
+bot.on("message:photo", (ctx) => handlePhoto(ctx));
 
 // 语音/音频/圆形视频合并入口：Gemini 只转写，文字 AI 回答
 async function handleVoice(ctx) {
@@ -1813,11 +1903,11 @@ async function handleVoice(ctx) {
   }
 }
 bot.on(["message:voice", "message:audio", "message:video_note"], (ctx) =>
-  enqueue(ctx.chat.id, () => handleVoice(ctx)),
+  handleVoice(ctx),
 );
 
 bot.command("vision", async (ctx) => {
-  ctx.reply(
+  return ctx.reply(
     GEMINI_KEY
       ? "多模态已开启：直接发图片 = AI 看图（可配文字提问）；发语音 = AI 听写并回答。"
       : "未配置 GEMINI_API_KEY，请在 .env 配置后重启。",
@@ -1832,16 +1922,18 @@ const GH_FILE = `${DATA_DIR}/gh.json`;
 const WATCH_FILE = `${DATA_DIR}/watch.json`;
 const FILES_FILE = `${DATA_DIR}/files.json`;
 const SAVED_FILE = `${DATA_DIR}/saved.json`;
-const fxRules = loadJsonFile(FX_FILE, { nextId: 1, items: [] });
-const ghSubs = loadJsonFile(GH_FILE, { nextId: 1, items: [] });
-const watchItems = loadJsonFile(WATCH_FILE, { nextId: 1, items: [] });
+const fxRules = store.importFile("fx",FX_FILE, { nextId: 1, items: [] });
+const ghSubs = store.importFile("gh",GH_FILE, { nextId: 1, items: [] });
+const watchItems = store.importFile("watch",WATCH_FILE, { nextId: 1, items: [] });
 const fileReg = loadJsonFile(FILES_FILE, {});
-const savedReg = loadJsonFile(SAVED_FILE, { nextId: 1, items: {} }); // items[uidKey] = [{id,ts,title,text,url}]
-function saveJson(path, obj, tag) {
-  try {
-    saveJsonFile(path, obj);
-  } catch (e) {
-    logErr(`保存${tag}失败`, e);
+const savedReg = store.importFile("saved",SAVED_FILE, { nextId: 1, items: {} }); // items[uidKey] = [{id,ts,title,text,url}]
+function saveJson(file,obj,tag) {
+  const name=path.basename(file,".json");
+  try { store.put(0,name,obj); }
+  catch(e) {
+    Object.assign(obj,store.get(0,name));
+    e.persistence=true;
+    throw e;
   }
 }
 
@@ -1904,23 +1996,27 @@ async function fxTick() {
   try {
     const today = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
     for (const r of fxRules.items.slice()) {
+      if (r.paused || defer(r.chat_id,"fx",r.id)) continue;
       try {
         const price = await fxPriceOf(r);
-        if (!Number.isFinite(price)) continue;
-        if (fxRules.items.includes(r) && EX.fxShouldAlert(r, price, today)) {
+        if (!Number.isFinite(price)) throw new Error("无效汇率");
+        activity(db,"fx",r.id);
+        if ((fxRules.items.includes(r) && !r.paused) && EX.fxShouldAlert(r, price, today)) {
           await bot.api.sendMessage(r.chat_id, `💱 ${EX.fxLabel(r)}\n当前：${price}${r.dir === "above" ? "（已涨破）" : "（已跌破）"}\n今天不再重复提醒。`);
+        activity(db,"fx",r.id,"sent");
           r.lastAlert = today;
           saveJson(FX_FILE, fxRules, "汇率订阅");
         }
       } catch (e) {
-        logErr(`汇率查询失败 ${r.base}`, e);
+        activity(db,"fx",r.id,"检查或推送失败");
+      logErr(`汇率查询失败 ${r.base}`, e);
       }
     }
   } catch (e) {
     logErr("fxTick 异常", e);
   }
 }
-setInterval(fxTick, 60 * 60_000);
+setInterval(onceAtATime(fxTick,bgError), 60 * 60_000);
 
 // ---------- 5️⃣ GitHub Releases 监听 ----------
 bot.command("gh", async (ctx) => {
@@ -1958,6 +2054,7 @@ bot.command("gh", async (ctx) => {
 });
 async function ghTick() {
   for (const r of ghSubs.items.slice()) {
+      if (r.paused || defer(r.chat_id,"gh",r.id)) continue;
     try {
       let latest = null;
       try {
@@ -1969,20 +2066,23 @@ async function ghTick() {
         latest = EX.ghLatestOf(null, tags);
         if (latest && latest.url === "https://github.com/") latest.url = `https://github.com/${r.owner}/${r.repo}/releases`;
       }
-      if (!latest?.tag || !ghSubs.items.includes(r)) continue;
+      if (!latest?.tag || !(ghSubs.items.includes(r) && !r.paused)) continue;
+      activity(db,"gh",r.id);
       if (latest.tag !== r.lastTag) {
         if (r.lastTag != null) {
           await bot.api.sendMessage(r.chat_id, `🐙 ${r.owner}/${r.repo} 新版本 ${latest.tag}（此前 ${r.lastTag}）\n${latest.url ?? ""}`);
         }
+        if (r.lastTag != null) activity(db,"gh",r.id,"sent");
         r.lastTag = latest.tag;
         saveJson(GH_FILE, ghSubs, "GH订阅");
       }
     } catch (e) {
+      activity(db,"gh",r.id,"检查或推送失败");
       logErr(`GH 检查失败 ${r.owner}/${r.repo}`, e);
     }
   }
 }
-setInterval(ghTick, 30 * 60_000);
+setInterval(onceAtATime(ghTick,bgError), 30 * 60_000);
 
 // ---------- 6️⃣ 网页变化监控 ----------
 bot.command("watch", async (ctx) => {
@@ -2020,55 +2120,31 @@ bot.command("watch", async (ctx) => {
 });
 async function watchTick() {
   for (const r of watchItems.items.slice()) {
+      if (r.paused || defer(r.chat_id,"watch",r.id)) continue;
     try {
       const body = await safeFetchText(r.url, 20_000);
-      if (!body || !watchItems.items.includes(r)) continue;
+      if (!body || !(watchItems.items.includes(r) && !r.paused)) continue;
+      activity(db,"watch",r.id);
       const current = { ...r };
       const res = EX.watchChanged(current, body);
       if (res.changed) {
         await bot.api.sendMessage(r.chat_id, `👁 页面有变化：\n${r.url}\n\n${res.seg.trim().slice(0, 600)}`, { link_preview_options: { is_disabled: true } });
       }
+        if (res.changed) activity(db,"watch",r.id,"sent");
       if (current.lastHash !== r.lastHash) {
         r.lastHash = current.lastHash;
         saveJson(WATCH_FILE, watchItems, "网页监控");
       }
     } catch (e) {
+      activity(db,"watch",r.id,"检查或推送失败");
       logErr(`网页监控失败 #${r.id}`, e);
     }
   }
 }
-setInterval(watchTick, 30 * 60_000);
+setInterval(onceAtATime(watchTick,bgError), 30 * 60_000);
 
 // ---------- 7️⃣ 番茄钟 ----------
-const pomoSessions = new Map(); // chatKey -> {endsAt, round, timer, breakTimer}
-bot.command("pomo", (ctx) => {
-  const key = `${ctx.chat.id}:${ctx.from?.id ?? 0}`;
-  const arg = (ctx.match ?? "").trim();
-  if (arg === "stop") {
-    const s = pomoSessions.get(key);
-    if (!s) return ctx.reply("当前没有进行中的番茄钟。");
-    clearTimeout(s.timer);
-    if (s.breakTimer) clearTimeout(s.breakTimer);
-    pomoSessions.delete(key);
-    return ctx.reply("⏹ 番茄钟已结束。");
-  }
-  const previous = pomoSessions.get(key);
-  if (previous && !previous.ready) return ctx.reply("🍅 已有一个番茄钟在进行（/pomo stop 结束）。");
-  const min = arg ? Number(arg) : EX.POMO_WORK_DEFAULT;
-  if (!Number.isFinite(min) || min < 5 || min > 90) return ctx.reply("时长请设 5~90 分钟：/pomo 25");
-  const s = { round: (previous?.round ?? 0) + 1, ready: false };
-  pomoSessions.set(key, s);
-  const endAt = Date.now() + min * 60_000;
-  s.timer = setTimeout(() => {
-    const plan = EX.pomoPlan(min, s.round);
-    bot.api.sendMessage(ctx.chat.id, `🍅 第 ${s.round} 轮完成！休息 ${plan.breakMin} 分钟${plan.long ? "（长休息）" : ""}。\n休息后发 /pomo ${min} 开始下一轮。`).catch(() => {});
-    s.breakTimer = setTimeout(() => {
-      s.ready = true;
-      bot.api.sendMessage(ctx.chat.id, `⏰ 休息结束，可以开始下一轮：/pomo ${min}`).catch(() => {});
-    }, plan.breakMin * 60_000);
-  }, min * 60_000);
-  return ctx.reply(`🍅 专注中 ${min} 分钟（${new Date(endAt).toLocaleTimeString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false, hour: "2-digit", minute: "2-digit" })} 结束）\n第 ${s.round} 轮 · [⏹ /pomo stop 结束]`);
-});
+const pomoSessions=setupPersonal({bot,privateCommand,store,bgError,validDate:isValidDate});
 
 // ---------- 8️⃣ 文件云盘 ----------
 function filePath(uid, f) {
@@ -2116,10 +2192,18 @@ function fileDelete(uid, id) {
   const idx = items.findIndex((x) => x.id === Number(id));
   if (idx < 0) return null;
   const f = items[idx];
-  try { fs.unlinkSync(filePath(uid, f)); }
-  catch (e) { if (e.code !== "ENOENT") throw e; }
-  items.splice(idx, 1);
-  saveJsonFile(FILES_FILE, fileReg);
+  const src=filePath(uid,f),temp=src+".delete-"+randomUUID();
+  const exists=fs.existsSync(src);
+  if(exists) fs.renameSync(src,temp);
+  items.splice(idx,1);
+  try { saveJsonFile(FILES_FILE,fileReg); }
+  catch(e){
+    items.splice(idx,0,f);
+    if(exists) fs.renameSync(temp,src);
+    e.persistence=true;
+    throw e;
+  }
+  if(exists) fs.unlinkSync(temp);
   return f;
 }
 async function filesCommand(ctx, arg) {
@@ -2129,7 +2213,8 @@ async function filesCommand(ctx, arg) {
   if (!items.length) return ctx.reply("📂 文件库是空的。\n直接发文件（≤20MB）给我即自动保存；/files 查看、取回。");
   const used = EX.fileQuotaOf(fileReg, uid);
   if (arg === "clear") {
-    const kb = new InlineKeyboard().text("⚠️ 确认清空", "files:clear:yes").row().text("取消", "back");
+    const d=drafts.add(uid,{type:"clear",ids:items.map(f=>f.id)});
+    const kb = new InlineKeyboard().text("⚠️ 确认清空", "library:clear:"+d).row().text("取消","library:cancel:"+d);
     return ctx.reply(`确定删除全部 ${items.length} 个文件（${EX.fmtBytes(used)}）？此操作不可恢复。`, { reply_markup: kb });
   }
   const action = arg.match(/^(get|del)\s+(\d+)$/);
@@ -2149,14 +2234,22 @@ async function filesCommand(ctx, arg) {
       return ctx.reply("文件取回失败，请稍后再试。");
     }
   }
-  if (arg) return ctx.reply("用法：/files get <编号> · /files del <编号> · /files clear");
+  const q = arg.replace(/^search\s+/,"").toLowerCase();
+  return filePage(ctx,q,0);
+}
+function filePage(ctx,q,page){
+  const uid=ctx.from.id, items=(fileReg[uid]??[]).filter(f=>f.name.toLowerCase().includes(q)).reverse();
+  const used=EX.fileQuotaOf(fileReg,uid);
+  const token=drafts.add(uid,{type:"files",q});
   const lines = [`📂 我的文件（${items.length} 个 · 已用 ${EX.fmtBytes(used)}/${EX.fmtBytes(EX.FILE_QUOTA)}）`];
   const kb = new InlineKeyboard();
-  for (const f of items.slice(-10).reverse()) {
+  for (const f of items.slice(page*8,page*8+8)) {
     lines.push(`${f.id}. ${f.name.slice(0, 40)} · ${EX.fmtBytes(f.size)} · ${new Date(f.ts + 8 * 3600_000).toISOString().slice(5, 10)}`);
-    kb.text(`❌ ${f.id}`, `files:del:${f.id}`).row();
+    kb.text("取回 "+f.id,"library:get:"+f.id).text("解析","library:doc:"+f.id).text(`❌ ${f.id}`, `files:del:${f.id}`).row();
   }
-  kb.text("🗑 清空云盘", "files:clear");
+  if(page) kb.text("上一页",`library:files:${token}:${page-1}`);
+  if(items.length>(page+1)*8) kb.text("下一页",`library:files:${token}:${page+1}`);
+  kb.row().text("🗑 清空云盘", "files:clear");
   return ctx.reply(lines.join("\n") + "\n\n取回：/files get <编号> · 删除：点 ❌ 或 /files del <编号>", { reply_markup: kb });
 }
 bot.command("files", (ctx) => filesCommand(ctx, ctx.match.trim()));
@@ -2164,27 +2257,39 @@ bot.command("filesdel", (ctx) => filesCommand(ctx, `del ${ctx.match.trim()}`));
 bot.command("filesget", (ctx) => filesCommand(ctx, `get ${ctx.match.trim()}`));
 bot.command("filesclear", (ctx) => filesCommand(ctx, "clear"));
 bot.callbackQuery(/^files:del:(\d+)$/, async (ctx) => {
-  const f = fileDelete(ctx.from.id, ctx.match[1]);
-  if (!f) return ctx.answerCallbackQuery({ text: "没找到该编号", show_alert: true });
-  await ctx.answerCallbackQuery({ text: `已删除 ${f.name.slice(0, 30)}` });
-  await ctx.editMessageText(`📂 已删除。剩余 ${fileReg[ctx.from.id].length} 个 · /files 查看`).catch(() => {});
+  const id=Number(ctx.match[1]);
+  const draft=drafts.add(ctx.from.id,{type:"delete",id});
+  await ctx.answerCallbackQuery();
+  return ctx.reply("确认删除文件 #"+id+"？",{reply_markup:new InlineKeyboard().text("确认删除","library:delete:"+draft).text("取消","library:cancel:"+draft)});
+});
+button("library",async (ctx,[op,id,p])=>{
+  if(op==="get") return filesCommand(ctx,"get "+id);
+  if(op==="doc") return docCommand(ctx,id);
+  if(op==="note") return showSaved(ctx,"get "+id);
+  const d=drafts.read(ctx.from.id,id,["delete","clear","cancel"].includes(op));
+  if(op==="cancel") return ctx.reply("已取消。");
+  if(op==="clear" && d?.type==="clear"){
+    const items=fileReg[ctx.from.id]??[];
+    if(items.length!==d.ids.length || items.some((r,i)=>r.id!==d.ids[i])) return ctx.reply("文件列表已变化，请重新确认。");
+    return clearFiles(ctx);
+  }
+  if(!d || d.type!==op) return ctx.reply("操作已失效");
+  if(!["files","notes","delete"].includes(op)) return ctx.reply("操作已失效");
+  if(op==="files") return filePage(ctx,d.q,Number(p)||0);
+  if(op==="notes") return showSaved(ctx,d.q,Number(p)||0);
+  const f = fileDelete(ctx.from.id, d.id);
+  return ctx.reply(f?"已删除 "+f.name:"没找到该编号");
 });
 bot.callbackQuery("files:clear", async (ctx) => {
   await ctx.answerCallbackQuery();
   return filesCommand(ctx, "clear");
 });
-bot.callbackQuery("files:clear:yes", async (ctx) => {
-  await ctx.answerCallbackQuery();
+bot.callbackQuery("files:clear:yes",ctx=>ctx.answerCallbackQuery({text:"旧确认已失效，请重新打开 /files。"}));
+async function clearFiles(ctx) {
   const uid = ctx.from.id;
-  const remaining = [];
-  for (const f of fileReg[uid] ?? []) {
-    try { fs.unlinkSync(filePath(uid, f)); }
-    catch (e) { if (e.code !== "ENOENT") remaining.push(f); }
-  }
-  fileReg[uid] = remaining;
-  saveJsonFile(FILES_FILE, fileReg);
-  await ctx.editMessageText(remaining.length ? `有 ${remaining.length} 个文件未能删除。` : "🗑 云盘已清空。").catch(() => {});
-});
+  for (const f of [...(fileReg[uid]??[])]) fileDelete(uid,f.id);
+  return ctx.reply("云盘已清空。");
+}
 
 // ---------- 9️⃣ 随手存 ----------
 function savedOf(uidKey) {
@@ -2206,15 +2311,17 @@ async function savedAdd(ctx, text) {
       if (m) title = m[1].trim();
     } catch {}
   }
-  items.push({ id: savedReg.nextId++, ts: Date.now(), title, text: (text ?? "").slice(0, 2000), url });
+  items.push({ id: savedReg.nextId++, ts: Date.now(), title, text: text ?? "", url });
   saveJson(SAVED_FILE, savedReg, "随手存");
   await ctx.reply(`💾 已保存${title ? `：${title.slice(0, 40)}` : ""}（共 ${items.length} 条）`);
 }
-bot.command("saved", async (ctx) => {
+bot.command("saved",ctx=>showSaved(ctx,ctx.match.trim()));
+async function showSaved(ctx,raw,page=0) {
   const uid = ctx.from?.id;
   const uidKey = `${ctx.chat.id}:${uid}`;
   const items = savedOf(uidKey);
-  const raw = (ctx.match ?? "").trim();
+  const detail=raw.match(/^get\s+(\d+)$/);
+  if(detail) return replyLong(ctx,items.find(x=>x.id===Number(detail[1]))?.text || "未找到记录");
   const del = raw.match(/^del\s+(\d+)$/);
   if (del) {
     const n = Number(del[1]);
@@ -2226,14 +2333,21 @@ bot.command("saved", async (ctx) => {
   }
   if (!items.length) return ctx.reply("💾 随手存是空的。\n转发任何消息/链接给机器人即可保存，/saved 关键词 搜索。");
   const kw = raw || null;
-  const hits = items.filter((x) => EX.savedMatch(x, kw)).slice(-10).reverse();
-  const lines = [`💾 ${kw ? `搜索「${kw}」` : "最近保存"}（共 ${items.length} 条）`];
-  hits.forEach((x) => {
-    lines.push(`${x.id}. ${(x.title ?? (x.text || "").slice(0, 40)) || "(无内容)"}\n   ${new Date(x.ts + 8 * 3600_000).toISOString().slice(5, 10)} ${x.url ? x.url.slice(0, 60) : ""}`);
+  const hits=items.filter(x=>EX.savedMatch(x,kw)).reverse();
+  const lines=[`💾 随手存，匹配 ${hits.length} 条（共 ${items.length} 条）`];
+  const kb=new InlineKeyboard();
+  hits.slice(page*8,page*8+8).forEach(x=>{
+    lines.push(`${x.id}. ${(x.title||x.text).slice(0,100)}`);
+    if(isOwnPrivateChat(ctx)) kb.text("查看 "+x.id,"library:note:"+x.id).row();
   });
-  if (!hits.length) lines.push("（无匹配）");
-  ctx.reply(lines.join("\n") + "\n\n删除：/saved del <编号>");
-});
+  if(isOwnPrivateChat(ctx)){
+    const token=drafts.add(uid,{type:"notes",q:raw});
+    if(page) kb.text("上一页",`library:notes:${token}:${page-1}`);
+    if(hits.length>(page+1)*8) kb.text("下一页",`library:notes:${token}:${page+1}`);
+  }
+  return ctx.reply(lines.join("\n")+"\n/saved get 编号 查看全文，/saved del 编号 删除",
+    kb.inline_keyboard.flat().length?{reply_markup:kb}:{});
+}
 
 // ---------- 1️⃣1️⃣ 翻译 ----------
 const trLangMap = new Map(); // chatKey:uid -> lang
@@ -2276,12 +2390,12 @@ function memMenu(ctx, { edit = false } = {}) {
   const rows = MEM.listMemories(db, ctx.from.id);
   const lines = rows.length
     ? rows.map((r, i) => `${i + 1}. ${r.content}`).join("\n")
-    : "（还没有记忆。AI 会在对话中自动记住你的偏好）";
+    : "（暂无已保存的记忆）";
   const kb = new InlineKeyboard();
-  for (const r of rows.slice(0, 10)) kb.text(`❌ ${r.content.slice(0, 10)}`, `mem:del:${r.id}`);
+  rows.forEach((r,i)=>{kb.text(`❌ ${r.content.slice(0,10)}`,`mem:del:${r.id}`); if(i%2) kb.row();});
   if (rows.length) kb.row().text("🗑 清空记忆", "mem:clear");
   kb.row().text("« 返回主菜单", "back");
-  const text = `🧠 AI 记忆 · 共 ${rows.length}/${MEM.MEMORY_LIMIT} 条\n\n${lines}`;
+  const text = `🧠 AI 记忆（${prefs(ctx.from.id).memory?"已开启":"已关闭"}，/memory on 或 off）· 共 ${rows.length}/${MEM.MEMORY_LIMIT} 条\n\n${lines}`;
   return edit ? ctx.editMessageText(text, { reply_markup: kb }).catch(() => {}) : ctx.reply(text, { reply_markup: kb });
 }
 bot.callbackQuery("mem", async (ctx) => {
@@ -2291,18 +2405,29 @@ bot.callbackQuery("mem", async (ctx) => {
 });
 bot.callbackQuery(/^mem:del:(\d+)$/, async (ctx) => {
   if (ctx.chat?.type !== "private") return ctx.answerCallbackQuery("请私聊机器人使用此功能").catch(() => {});
+  memorySwitch(ctx.from.id,!!prefs(ctx.from.id).memory);
   await ctx.answerCallbackQuery({ text: MEM.deleteMemory(db, ctx.from.id, Number(ctx.match[1])) ? "已删除" : "不存在" });
   await memMenu(ctx, { edit: true });
 });
 bot.callbackQuery("mem:clear", async (ctx) => {
   if (ctx.chat?.type !== "private") return ctx.answerCallbackQuery("请私聊机器人使用此功能").catch(() => {});
   await ctx.answerCallbackQuery();
+  memorySwitch(ctx.from.id,!!prefs(ctx.from.id).memory);
   MEM.clearMemories(db, ctx.from.id);
   await memMenu(ctx, { edit: true });
 });
-bot.command("memory", (ctx) => ctx.chat?.type === "private" ? memMenu(ctx) : ctx.reply("请私聊机器人使用此功能"));
+function memorySwitch(uid,on) {
+  updatePrefs(uid,{memory:on,memoryRev:(prefs(uid).memoryRev??0)+1});
+  memExtractAt.delete(uid);
+}
+privateCommand("memory",(ctx,arg)=>{
+  if(arg==="on" || arg==="off") memorySwitch(ctx.from.id,arg==="on");
+  return memMenu(ctx);
+});
 const memExtractAt = new Map(); // userId -> last extract ts（每 5 分钟最多提取一次）
 function extractMemory(userId, userText, answer) {
+  const {memory,memoryRev}=prefs(userId);
+  if(!memory) return;
   const last = memExtractAt.get(userId) ?? 0;
   if (Date.now() - last < 5 * 60_000) return;
   if (!userText || userText.length < 8 || !LLM_KEY) return;
@@ -2315,7 +2440,7 @@ function extractMemory(userId, userText, answer) {
     const m = out.match(/\[[\s\S]*\]/);
     if (!m) return;
     const arr = JSON.parse(m[0]);
-    if (!Array.isArray(arr)) return;
+    if (!Array.isArray(arr) || prefs(userId).memoryRev !== memoryRev) return;
     for (const item of arr.slice(0, 3)) {
       if (typeof item === "string" && item.trim()) MEM.addMemory(db, userId, item.trim());
     }
@@ -2365,9 +2490,9 @@ async function handlePlainText(ctx) {
     if (subCtx(ctx).isGroup) return ctx.reply("第一版只支持私聊创建个人好价订阅：请私聊我后发送。");
     return subscribeDeal(ctx, ctx.message.text);
   }
-  if (isOwnPrivateChat(ctx) && /^(每天|每周|每月|今天|明天|后天|早上|上午|中午|下午|晚上)/.test(ctx.message.text.trim())) {
-    const parsed = parseReminderText(ctx.message.text);
-    if (parsed.ok) return previewReminder(ctx, parsed);
+  if (isOwnPrivateChat(ctx)) {
+    const handled=await hub.handle(ctx);
+    if(handled!==false) return handled;
   }
   // 3) 私聊链接 → 收藏/总结提示（AI 模式开启时仍走 AI，链接手动 /save）
   if (ctx.chat.type === "private" && !aiOf(ctx).enabled) {
@@ -2395,7 +2520,7 @@ async function handlePlainText(ctx) {
   const historyBefore = [...s.history];
   const withUser = applyAiHistory(s.history, ctx.message.text, null);
   try {
-    const memCtx = ctx.chat?.type === "private" ? MEM.memoryContext(db, ctx.from.id) : "";
+    const memCtx = isOwnPrivateChat(ctx) && prefs(ctx.from.id).memory ? MEM.memoryContext(db, ctx.from.id) : "";
     const answer = await chatAI([
       { role: "system", content: memCtx ? `${AI_SYSTEM}\n\n${memCtx}` : AI_SYSTEM },
       ...contextMsgs,
@@ -2408,7 +2533,7 @@ async function handlePlainText(ctx) {
     if (ctx.chat?.type === "private") extractMemory(ctx.from.id, ctx.message.text, answer);
   } catch (e) {
     logErr("AI 对话出错", e, secrets); // 失败：历史保持不变
-    ctx.reply("AI 调用失败，稍后再试。");
+    return ctx.reply("AI 调用失败，稍后再试。");
   }
 }
 
@@ -2503,6 +2628,10 @@ bot.command("history", async (ctx) => {
   return renderHistory(ctx);
 });
 const TOOLS = [
+  ["📅 记账、打卡、倒计时", "tools:personal"],
+  ["🔍 文件分析、二维码、时区", "tools:documents"],
+  ["📢 物流、价格、热点跟踪", "tools:tracking"],
+  ["🌙 晨报和晚报设置", "tools:brief"],
   ["💱 汇率订阅（USD/CNY 币价阈值提醒）", "tools:fx"],
   ["🐙 GitHub 监听（新版本自动推送）", "tools:gh"],
   ["👁 网页监控（页面变化推送）", "tools:watch"],
@@ -2520,6 +2649,10 @@ function toolsKb(back = true) {
 }
 function toolsUsage(key) {
   return {
+    personal: "个人工具\n/bill 18.50 午餐 记支出，/bill +500 退款 记收入\n/bill 查看本月账单\n/checkin 每日签到\n/habit add 阅读 创建习惯，/habit done 编号 打卡\n/countdown add 2027-10-01 国庆",
+    documents: "文件和二维码\n/doc 1 原文 本地提取，/doc 1 总结 确认后发送给模型\n/qr 文字 生成二维码，回复图片发送 /qr 识别\n/timezone Asia/Shanghai Europe/London",
+    tracking: "跟踪订阅\n/hotwatch add 人工智能\n/price add 商品编号 目标价\n/express add 快递公司代码 运单号\n查价与物流需管理员配置服务。/subs 管理订阅。",
+    brief: "晨报 /digest，晚报 /evening\n/evening on 开启，/evening time 21:00 设定时间\n/digest options 或 /evening options 查看栏目\n/digest news on 开启热点",
     fx: `💱 汇率/币价订阅\n/fx add USD 7.30 —— USD/CNY 低于 7.30 提醒\n/fx add BTC 100000 up —— 币价高于 10 万刀提醒（对 USDT）\n/fx del <编号> 删除 · /fx 列表`,
     gh: `🐙 GitHub 新版本监听\n/gh add owner/repo —— 出新版本自动推送\n/gh del <编号> · /gh 列表`,
     watch: `👁 网页变化监控\n/watch add <网址> [关键词] —— 每 30 分钟检查，变化推送差异\n/watch del <编号> · /watch 列表`,
@@ -2530,6 +2663,11 @@ function toolsUsage(key) {
     voice: `🎙 语音模式\n当前：见下方按钮 · 切换后发语音生效\ntodo 模式：说「明天下午三点开会」直接建提醒\nchat 模式：语音转写后 AI 回答`,
   }[key];
 }
+bot.callbackQuery("tools:admin",async ctx=>{
+  await ctx.answerCallbackQuery();
+  if(!isAdminPrivate(ctx)) return ctx.reply("仅管理员私聊可用。");
+  return ctx.reply("/backup 查看备份设置与最近备份，/backup now 立即创建，/backup verify 校验。/monitor 主动监控，/checkup 自检。");
+});
 bot.callbackQuery("tools", async (ctx) => {
   await ctx.answerCallbackQuery();
   const body = `🧰 工具箱\n点击下面任意工具查看用法与当前状态：`;
@@ -2544,13 +2682,13 @@ for (const [, data] of TOOLS) {
     // 动态内容：列表/当前状态
     let extra = "";
     if (key === "fx") {
-      const mine = fxRules.items.filter((r) => r.user_id === ctx.from?.id);
+      const mine = fxRules.items.filter((r) => r.user_id === ctx.from?.id && r.chat_id === ctx.chat.id);
       if (mine.length) extra = "\n当前订阅：\n" + mine.map((r) => `${r.id}. ${EX.fxLabel(r)}`).join("\n") + "\n\n";
     } else if (key === "gh") {
-      const mine = ghSubs.items.filter((r) => r.user_id === ctx.from?.id);
+      const mine = ghSubs.items.filter((r) => r.user_id === ctx.from?.id && r.chat_id === ctx.chat.id);
       if (mine.length) extra = "\n当前关注：\n" + mine.map((r) => `${r.id}. ${r.owner}/${r.repo}`).join("\n") + "\n\n";
     } else if (key === "watch") {
-      const mine = watchItems.items.filter((r) => r.user_id === ctx.from?.id);
+      const mine = watchItems.items.filter((r) => r.user_id === ctx.from?.id && r.chat_id === ctx.chat.id);
       if (mine.length) extra = "\n监控中：\n" + mine.map((r) => `${r.id}. ${r.url.slice(0, 50)}${r.keyword ? `（${r.keyword}）` : ""}`).join("\n") + "\n\n";
     } else if (key === "files") {
       const items = fileReg[String(ctx.from?.id)] ?? [];
@@ -2568,7 +2706,7 @@ for (const [, data] of TOOLS) {
       const s = pomoSessions.get(`${ctx.chat.id}:${ctx.from?.id ?? 0}`);
       extra = s ? `\n状态：第 ${s.round} 轮进行中（/pomo stop 结束）\n\n` : "\n当前没有进行中的番茄钟\n\n";
     }
-    await ctx.reply(toolsUsage(key) + extra, { reply_markup: kb });
+    await replyLong(ctx,toolsUsage(key)+extra,{reply_markup:kb});
   });
 }
 bot.callbackQuery("tools:voiceswitch", async (ctx) => {
@@ -2656,7 +2794,7 @@ bot.callbackQuery("hist:enable", async (ctx) => {
 bot.callbackQuery("hist:disable", async (ctx) => {
   await ctx.answerCallbackQuery().catch(() => {});
   CH.setEnabled(db, ctx.from.id, false);
-  ctx.reply("已暂停保存。旧记录在保留期内仍可查阅。");
+  return ctx.reply("已暂停保存。旧记录在保留期内仍可查阅。");
   return renderHistory(ctx);
 });
 function legacyHistory(uid) {
@@ -2753,13 +2891,13 @@ bot.callbackQuery("updates:on", async (ctx) => {
   await ctx.answerCallbackQuery().catch(() => {});
   U.setNoticeEnabled(db, ctx.from.id, true);
   U.markReachable(db, ctx.from.id);
-  ctx.reply("已开启，下次部署成功后将收到通知");
+  return ctx.reply("已开启，下次部署成功后将收到通知");
   return renderUpdates(ctx);
 });
 bot.callbackQuery("updates:off", async (ctx) => {
   await ctx.answerCallbackQuery().catch(() => {});
   U.setNoticeEnabled(db, ctx.from.id, false);
-  ctx.reply("已关闭更新通知");
+  return ctx.reply("已关闭更新通知");
   return renderUpdates(ctx);
 });
 let noticeBusy = false;
@@ -2824,7 +2962,9 @@ function isAdminPrivate(ctx) {
   return isOwnPrivateChat(ctx) && !!adminSet?.has(ctx.from.id);
 }
 function digestSection(chatId, section) {
-  const s = digest.settings[String(chatId)]?.sections?.[section];
+  const config = digest.settings[String(chatId)];
+  const s = config?.sections?.[section];
+  if(!config?.enabled && (s==="both"||s==="digest")) return "independent";
   return s ?? "independent";
 }
 
@@ -2835,7 +2975,7 @@ function saveDigest() {
   try {
     saveJsonFile(DIGEST_FILE, digest);
   } catch (e) {
-    logErr("保存简报设置失败", e);
+    rollbackJson(DIGEST_FILE,digest,e);
   }
 }
 function digestSettingsOf(chatId) {
@@ -2851,29 +2991,34 @@ const inDigest = (mode) => mode === "digest" || mode === "both";
 async function buildDigest(chatId) {
   const s = digestSettingsOf(chatId);
   const today = bjParts().date;
+  let weatherId;
   const lines = [`☀️ ${Number(today.slice(5, 7))} 月 ${Number(today.slice(8))} 日简报`];
   // 天气
   if (inDigest(s.sections.weather)) {
-    const cities = weatherCities(chatId).map((x) => x.target);
+    const cities = weatherCities(chatId).filter(s=>s.enabled).map((x) => x.target);
     if (cities.length) {
       try {
-        const w = await fetchWeather(cities[0]);
+        const city=cities.includes(s.city)?s.city:cities[0];
+        const sub=weatherCities(chatId).find(r=>r.target===city && r.enabled);
+        const w = await fetchWeather(city).catch(()=>null);
+        if(sub) activity(db,"weather",sub.id,w?"ok":"天气暂不可用");
+        if(w) weatherId=sub?.id;
         const wl = (w?.text ?? "").split("\n");
-        lines.push(w ? [wl[3]?.trim(), wl[4]?.trim(), wl[7]?.trim()].filter(Boolean).join(" · ") : "天气暂不可用");
+        lines.push(w ? [wl[0],wl[3]?.trim(), wl[4]?.trim(), wl[7]?.trim(),w.clothing].filter(Boolean).join(" · ") : "天气暂不可用");
       } catch {
         lines.push("天气暂时不可用");
       }
     } else lines.push("🌤️ 未订阅天气");
   }
   // 今日提醒（含重复提醒的当天实例）
-  {
+  if(s.reminders!==false){
     const mine = EX.todaysReminders(reminders.items.filter((r) => String(r.chatId) === String(chatId)));
     if (mine.length) {
       lines.push(`⏰ 今日提醒 ${mine.length} 条：`, ...mine.slice(0, 5).map((r) => `  · ${r.at} ${r.text.slice(0, 40)}`));
     }
   }
   // 待办（今天到期或逾期）
-  {
+  if(s.tasks!==false){
     const bucket = Number(chatId) > 0 ? todos[`${chatId}:${chatId}`] ?? todos[chatId] : todos[chatId];
     const list = (bucket ?? []).filter((t) => !t.done && t.dueDate);
     const dueToday = list.filter((t) => t.dueDate === today);
@@ -2905,7 +3050,8 @@ async function buildDigest(chatId) {
       ids.push(row.id);
     }
   }
-  return { text: lines.join("\n"), ids, legacyCount };
+  if(Number(chatId)>0) lines.push(...await briefing.more(Number(chatId),s));
+  return { text: lines.join("\n"), ids, legacyCount, weatherId };
 }
 bot.command("digest", async (ctx) => {
   const arg = (ctx.match ?? "").trim();
@@ -2917,6 +3063,7 @@ bot.command("digest", async (ctx) => {
     saveDigest();
     return ctx.reply(`📬 每日简报已开启（默认北京时间 ${s.time}，默认只含待办）。\n当前天气/RSS/好价仍按原方式推送；用 /digest settings 可改为汇总到简报。`);
   }
+  if (arg==="off" && Object.values(s.sections).includes("digest")) return digestOffPrompt(ctx);
   if (arg === "off") {
     const wasEnabled = s.enabled;
     s.enabled = false;
@@ -2932,6 +3079,7 @@ bot.command("digest", async (ctx) => {
     return ctx.reply(`✅ 简报时间已改为每天北京时间 ${s.time}。`);
   }
   if (arg === "settings") return renderDigestSettings(ctx);
+  if (arg && isOwnPrivateChat(ctx)) return briefing.options(ctx,s,arg,"/digest");
   return showDigest(ctx);
 });
 async function showDigest(ctx) {
@@ -2945,8 +3093,18 @@ bot.callbackQuery("digest", async (ctx) => {
   return showDigest(ctx);
 });
 bot.callbackQuery("noop2", (ctx) => ctx.answerCallbackQuery({ text: "当前模式" }));
-bot.callbackQuery("dgtOn", async (ctx) => { await ctx.answerCallbackQuery(); digestSettingsOf(ctx.chat.id).enabled = true; saveDigest(); ctx.reply("✅ 简报已开启（默认北京时间 08:00）。"); });
-bot.callbackQuery("dgtOff", async (ctx) => { await ctx.answerCallbackQuery(); digestSettingsOf(ctx.chat.id).enabled = false; saveDigest(); ctx.reply("📬 简报已关闭，各栏目独立推送不受影响。"); });
+bot.callbackQuery("dgtOn", async (ctx) => { await ctx.answerCallbackQuery(); digestSettingsOf(ctx.chat.id).enabled = true; saveDigest(); return ctx.reply("✅ 简报已开启（默认北京时间 08:00）。"); });
+function digestOffPrompt(ctx) {
+  return ctx.reply("关闭简报后，原来仅简报的栏目如何处理？",{reply_markup:new InlineKeyboard()
+    .text("恢复即时推送","dgtS:stop:independent").text("暂停这些栏目","dgtS:stop:off")});
+}
+bot.callbackQuery("dgtOff",async ctx=>{
+  await ctx.answerCallbackQuery();
+  const s=digestSettingsOf(ctx.chat.id);
+  if(Object.values(s.sections).includes("digest")) return digestOffPrompt(ctx);
+  s.enabled=false; saveDigest();
+  return ctx.reply("简报已关闭。");
+});
 bot.callbackQuery("dgtSet", async (ctx) => {
   await ctx.answerCallbackQuery();
   return renderDigestSettings(ctx);
@@ -2959,16 +3117,22 @@ function renderDigestSettings(ctx) {
     kb.text("仅简报", `dgtS:${sec}:digest`).text("两者都发", `dgtS:${sec}:both`).text("即时", `dgtS:${sec}:independent`).text("关闭", `dgtS:${sec}:off`).row();
   }
   kb.text("✅ 全部汇总到简报", "dgtAll").row().text("« 返回", "back");
-  ctx.reply("简报栏目设置：", { reply_markup: kb });
+  return ctx.reply("简报栏目设置：", { reply_markup: kb });
 }
 bot.callbackQuery(/^dgtS:(\w+):(independent|digest|both|off)$/, async (ctx) => {
   await ctx.answerCallbackQuery();
   const [, sec, mode] = ctx.match;
   const s = digestSettingsOf(ctx.chat.id);
-  if (!SECTION_NAMES[sec]) return;
+  if(sec==="stop" && ["off","independent"].includes(mode)){
+    for(const k of Object.keys(SECTION_NAMES)) if(s.sections[k]==="digest") s.sections[k]=mode;
+    s.enabled=false; saveDigest();
+    return ctx.reply("简报已关闭，原仅简报栏目已切换为"+SECTION_MODES[mode]);
+  }
+  if (!Object.hasOwn(SECTION_NAMES,sec)) return;
+  if(inDigest(mode)) s.enabled=true;
   s.sections[sec] = mode;
   saveDigest();
-  ctx.reply(`${SECTION_NAMES[sec]} → ${SECTION_MODES[mode]}${mode === "off" ? "（该栏目所有推送暂停）" : ""}`);
+  return ctx.reply(`${SECTION_NAMES[sec]} → ${SECTION_MODES[mode]}${mode === "off" ? "（该栏目所有推送暂停）" : ""}`);
 });
 bot.callbackQuery("dgtAll", async (ctx) => {
   await ctx.answerCallbackQuery();
@@ -2976,7 +3140,7 @@ bot.callbackQuery("dgtAll", async (ctx) => {
   s.sections = { weather: "digest", rss: "digest", deals: "digest" };
   s.enabled = true;
   saveDigest();
-  ctx.reply("✅ 已切换：天气/RSS/好价均只发简报（独立推送已停止）。改回「两者都发」可恢复双渠道。");
+  return ctx.reply("✅ 已切换：天气/RSS/好价均只发简报（独立推送已停止）。改回「两者都发」可恢复双渠道。");
 });
 // 自动简报调度：每分钟检查，当天时间到且未发则补发（sentDay 持久化防重）
 let digestRunning = false;
@@ -2992,8 +3156,10 @@ async function digestTick() {
       if (nowMin < s.time) continue;
       try {
         const body = await buildDigest(chatId);
+        if(!s.enabled || s.sentDay===p.date) continue;
         for (const part of chunkText(body.text)) await bot.api.sendMessage(chatId, part);
         D.acknowledgeDigest(db, chatId, body.ids);
+        if(body.weatherId) activity(db,"weather",body.weatherId,"sent");
         if (body.legacyCount) digest.dealQ[chatId].splice(0, body.legacyCount);
         s.sentDay = p.date; // 发送成功才记录进度
         saveDigest();
@@ -3016,8 +3182,7 @@ function saveRl() {
   try {
     saveJsonFile(RL_FILE, readlater);
   } catch (e) {
-    logErr("保存稍后读失败", e);
-    throw e;
+    rollbackJson(RL_FILE,readlater,e);
   }
 }
 function rlKey(ctx) {
@@ -3082,7 +3247,7 @@ bot.command("save", async (ctx) => {
   } catch {
     return ctx.reply("保存失败：数据写入出错。");
   }
-  ctx.reply(r.merged ? `已收藏（合并标签）：${r.item.norm}\n已有记录，未重复创建。` : `🔖 已收藏：${r.item.norm}${tag ? ` #${tag}` : ""}\n用 /readlater 查看。`);
+  return ctx.reply(r.merged ? `已收藏（合并标签）：${r.item.norm}\n已有记录，未重复创建。` : `🔖 已收藏：${r.item.norm}${tag ? ` #${tag}` : ""}\n用 /readlater 查看。`);
 });
 function rlListPage(chatKey, filterFn, page) {
   const list = rlOf(chatKey).filter(filterFn).sort((a, b) => b.createdAt - a.createdAt);
@@ -3150,14 +3315,14 @@ bot.callbackQuery(/^rlt:(.+)$/, async (ctx) => {
   if (!item) return ctx.reply("条目不存在或已删除，请刷新 /readlater。");
   item.readAt = item.readAt ? null : Date.now();
   saveRl();
-  ctx.reply(item.readAt ? "✅ 已标为已读" : "已标为未读");
+  return ctx.reply(item.readAt ? "✅ 已标为已读" : "已标为未读");
 });
 bot.callbackQuery(/^rld:(.+)$/, async (ctx) => {
   await ctx.answerCallbackQuery();
   const item = rlOf(rlKey(ctx)).find((x) => x.id === ctx.match[1]);
   if (!item) return ctx.reply("条目不存在，请刷新。");
   pendingRlDel.set(rlKey(ctx), { id: item.id, ts: Date.now() });
-  ctx.reply(`确认删除「${item.title}」？`, { reply_markup: new InlineKeyboard().text("🗑 确认删除", `rlok:${item.id}`).row().text("取消", "rlc") });
+  return ctx.reply(`确认删除「${item.title}」？`, { reply_markup: new InlineKeyboard().text("🗑 确认删除", `rlok:${item.id}`).row().text("取消", "rlc") });
 });
 const pendingRlDel = new Map();
 bot.callbackQuery(/^rlok:(.+)$/, async (ctx) => {
@@ -3170,9 +3335,9 @@ bot.callbackQuery(/^rlok:(.+)$/, async (ctx) => {
   if (idx < 0) return ctx.reply("条目已不存在。");
   list.splice(idx, 1);
   saveRl();
-  ctx.reply("已删除。");
+  return ctx.reply("已删除。");
 });
-bot.callbackQuery("rlc", async (ctx) => { await ctx.answerCallbackQuery(); pendingRlDel.delete(rlKey(ctx)); ctx.reply("已取消。"); });
+bot.callbackQuery("rlc", async (ctx) => { await ctx.answerCallbackQuery(); pendingRlDel.delete(rlKey(ctx)); return ctx.reply("已取消。"); });
 bot.callbackQuery(/^rla:(\w+):(\d+)$/, async (ctx) => {
   await ctx.answerCallbackQuery();
   const c = linkCache.get(ctx.match[1]);
@@ -3187,7 +3352,7 @@ bot.callbackQuery(/^rla:(\w+):(\d+)$/, async (ctx) => {
   } catch {
     return ctx.reply("保存失败：数据写入出错。");
   }
-  ctx.reply(r.merged ? "该链接已在稍后读中（标签已合并）。" : `🔖 已收藏：${url}`);
+  return ctx.reply(r.merged ? "该链接已在稍后读中（标签已合并）。" : `🔖 已收藏：${url}`);
 });
 bot.callbackQuery(/^rls:(\w+)$/, async (ctx) => {
   await ctx.answerCallbackQuery();
@@ -3224,19 +3389,18 @@ setInterval(async () => {
 }, 60_000);
 
 // ---------- 5. AI 网页摘要与文章问答 ----------
-const articleCache = new Map(); // token -> {title, text, url, ts}（30 分钟过期，容量 50）
-const SUMMARY_MAP_FILE = `${DATA_DIR}/summary_map.json`;
-const summaryMap = loadJsonFile(SUMMARY_MAP_FILE, {}); // `${chatKey}:${msgId}` -> {token, ts}
-function saveSummaryMap() {
-  try { saveJsonFile(SUMMARY_MAP_FILE, summaryMap); } catch (e) { logErr("保存摘要映射失败", e); }
+const articleCache = new Map(store.get(0,"articleCache",[]));
+const summaryMap = store.get(0,"summaryMap");
+function saveSummaryMap(){
+  for(const [key,r] of articleCache) if(Date.now()-r.ts>1800000) articleCache.delete(key);
+  for(const [key,r] of Object.entries(summaryMap)) if(!articleCache.has(r.token)) delete summaryMap[key];
+  store.put(0,"articleCache",[...articleCache]);
+  store.put(0,"summaryMap",summaryMap);
 }
-function cacheArticle(chatKey, url, title, text) {
-  const token = randomUUID();
-  articleCache.set(token, { chatKey, url, title, text, ts: Date.now() });
-  if (articleCache.size > 50) {
-    const oldest = [...articleCache.entries()].sort((a, b) => a[1].ts - b[1].ts)[0][0];
-    articleCache.delete(oldest);
-  }
+function cacheArticle(chatKey,url,title,text){
+  const token=randomUUID();
+  articleCache.set(token,{chatKey,url,title,text,ts:Date.now()});
+  if(articleCache.size>50) articleCache.delete(articleCache.keys().next().value);
   return token;
 }
 async function fetchArticleFor(ctx, url) {
@@ -3274,30 +3438,13 @@ bot.command("summary", async (ctx) => {
 // 回复摘要/RSS 推送发 /ask：仅基于所选文章回答（合并进原 /ask，见上方注册）
 
 // ---------- 6. 商品降价提醒（框架就绪，默认关闭：未接入可信查价来源） ----------
-const PRICE_FILE = `${DATA_DIR}/price.json`;
-const priceRules = loadJsonFile(PRICE_FILE, {});
-function savePrice() {
-  try { saveJsonFile(PRICE_FILE, priceRules); } catch (e) { logErr("保存价格规则失败", e); throw e; }
-}
-function priceOf(ctx) {
-  const k = rlKey(ctx);
-  if (!priceRules[k]) priceRules[k] = [];
-  return priceRules[k];
-}
-const PRICE_ENABLED = !!process.env.PRICE_SOURCE; // 接入可信查价来源后才开启
-function priceDisabledMsg(ctx) {
-  return ctx.reply(
-    "📉 商品查价暂未开放：尚未接入稳定、合规的实时查价接口（此前实测京东 p.3.cn 超时、慢慢买接口失效，优惠标题里的价格不能当实时价格）。\n" +
-    "好价关键词订阅（/deal add）仍然可用，命中优惠会推送。\n接入新商城需要：公开商品页价格接口 + 脱敏响应样例验证，配置 PRICE_SOURCE 后开启。",
-  );
-}
-bot.command("price", (ctx) => {
-  if (!PRICE_ENABLED) return priceDisabledMsg(ctx);
-  ctx.reply("查价功能未启用。");
+const tracking=setupTracking({
+  privateCommand,store,db,defer,httpJson,bgError,
+  hot:id=>fetchHotWithDb(id,hotOpts()),send:(uid,text)=>bot.api.sendMessage(uid,text),
 });
-bot.callbackQuery("pricetrack", async (ctx) => {
+bot.callbackQuery("pricetrack",async ctx=>{
   await ctx.answerCallbackQuery();
-  return priceDisabledMsg(ctx);
+  return ctx.reply("私聊 /price 查看或添加价格跟踪。");
 });
 
 // ---------- 7. 服务器状态（管理员私聊） ----------
@@ -3385,7 +3532,7 @@ bot.callbackQuery(/^tkc:(\w+)$/, async (ctx) => {
   }
   d.confirmed = true; // 记录确认 ID，重复点击只执行一次
   voiceDrafts.delete(token);
-  ctx.reply(`✅ 已添加 ${added.length} 条待办：\n${added.map((a) => `· ${a.text}${a.dueDate ? `（${a.dueDate}）` : ""}`).join("\n")}`);
+  return ctx.reply(`✅ 已添加 ${added.length} 条待办：\n${added.map((a) => `· ${a.text}${a.dueDate ? `（${a.dueDate}）` : ""}`).join("\n")}`);
 });
 bot.callbackQuery(/^tka:(\w+)$/, async (ctx) => {
   const d = voiceDrafts.get(ctx.match[1]);
@@ -3399,12 +3546,12 @@ bot.callbackQuery(/^tka:(\w+)$/, async (ctx) => {
   try { saveTodos(); } catch { list.pop(); return ctx.reply("保存失败：数据写入出错。"); }
   d.confirmed = true;
   voiceDrafts.delete(ctx.match[1]);
-  ctx.reply("✅ 已把完整转写存为一条待办。");
+  return ctx.reply("✅ 已把完整转写存为一条待办。");
 });
 bot.callbackQuery("tkx", async (ctx) => {
   await ctx.answerCallbackQuery();
   for (const [k, d] of voiceDrafts) if (d.userId === ctx.from?.id) voiceDrafts.delete(k);
-  ctx.reply("已取消，未写入任何待办。");
+  return ctx.reply("已取消，未写入任何待办。");
 });
 // 语音消息末尾附「提取待办」按钮（私聊）
 bot.callbackQuery(/^vd:(\w+)$/, async (ctx) => {
@@ -3430,7 +3577,7 @@ bot.callbackQuery(/^vd:(\w+)$/, async (ctx) => {
     d.candidates = candidates;
     d.selected = new Set(candidates.map((_, i) => i));
     await ctx.api.deleteMessage(ctx.chat.id, msg.message_id).catch(() => {});
-    ctx.reply(`识别出 ${candidates.length} 条候选（点击勾选，点「确认添加」写入）：`, {
+    return ctx.reply(`识别出 ${candidates.length} 条候选（点击勾选，点「确认添加」写入）：`, {
       reply_markup: todoDraftKeyboard(d, ctx.match[1]),
     });
   } catch (e) {
@@ -3440,46 +3587,151 @@ bot.callbackQuery(/^vd:(\w+)$/, async (ctx) => {
 });
 
 setInterval(() => {
+  drafts.clean(); hub.clean();
   const cutoff = Date.now() - PENDING_TTL;
   for (const map of [histState, reminderPending, photoDrafts, voiceDrafts, linkCache, rlViews, pendingRlDel]) {
     for (const [key, value] of map) if (value.ts < cutoff) map.delete(key);
   }
 }, PENDING_TTL);
 
+
+function defer(uid,kind,id,duplicate=false) {
+  if(uid<=0) return 0;
+  const p=prefs(uid);
+  const quiet=quietUntil(p);
+  if(quiet || !p.interval) return quiet;
+  if(duplicate) return Date.now()+30000;
+  const last=db.prepare("SELECT sent_at FROM subscription_activity WHERE kind=? AND sub_id=?").get(kind,id)?.sent_at;
+  const next=(last??0)+p.interval*60000;
+  return next>Date.now()?next:0;
+}
+function extraSubs(uid) {
+  return [
+    ["fx",fxRules,FX_FILE,EX.fxLabel],
+    ["gh",ghSubs,GH_FILE,r=>r.owner+"/"+r.repo],
+    ["watch",watchItems,WATCH_FILE,r=>r.url],
+  ].flatMap(([kind,obj,file,label])=>obj.items.filter(r=>r.chat_id===uid&&r.user_id===uid).map(r=>({
+    kind,id:r.id,label:label(r),enabled:!r.paused,change(action){
+      if(action==="remove") obj.items=obj.items.filter(x=>x!==r);
+      else r.paused=action==="pause";
+      saveJson(file,obj,kind);
+    },
+  }))).concat(tracking.list(uid));
+}
+async function scheduleNews(ctx,plan) {
+  const prior=weatherCities(ctx.chat.id).find(r=>r.target===plan.city);
+  if(prior && !prior.enabled) return ctx.reply("该城市已暂停，请先用 /subs 恢复，再设置简报。");
+  if(!prior){
+    if(!await subscribeCity(ctx,plan.city)) return;
+  }
+  const s=digestSettingsOf(ctx.chat.id);
+  s.sections.weather="digest";
+  Object.assign(s,{enabled:true,time:plan.time,topic:plan.topic,city:plan.city,news:true});
+  saveDigest();
+  return ctx.reply("每日简报已更新，可用 /digest 预览。");
+}
+const briefing=setupBriefing({
+  settings:digest,save:saveDigest,privateCommand,chat:chatAI,hasModel:!!(LLM_BASE&&LLM_KEY),
+  hot:id=>fetchHotWithDb(id,hotOpts()),tasks:uid=>todos[uid+":"+uid]??todos[uid]??[],
+  reminders,gh:ghSubs,fx:fxRules,quote:fxPriceOf,send:(id,text)=>bot.api.sendMessage(id,text),bgError,
+});
+setupMonitor({privateCommand,admin:isAdminPrivate,notify:notifyAdmins,store,statusPath:HOST_STATUS_FILE,bgError});
+const documents=setupDocuments({privateCommand,button,drafts,files:fileReg,filePath,download:downloadTgFile,replyLong,
+  chat:chatAI,hasModel:!!(LLM_KEY&&LLM_BASE)});
+const docCommand=documents.doc;
+const hub=installHub({
+  db,store,privateCommand,button,drafts,prefs,updatePrefs,models,extraSubs,replyLong,
+  rates,model:modelOf,memory:memorySwitch,weather:fetchWeather,subscribe:subscribeCity,
+  files:fileReg,showFiles:filesCommand,showSaved,notes:ctx=>savedOf(rlKey(ctx)),reading:ctx=>rlOf(rlKey(ctx)),
+  tasks:todosOf,alarms:ctx=>reminders.items.filter(r=>ownsReminder(ctx,r)&&!r.done),
+  preview:previewReminder,chat:chatAI,hasModel:!!(LLM_BASE&&LLM_KEY),scheduleNews,
+  addTask(ctx,text){
+    todosOf(ctx).push({id:"t"+todoIdCounter++,text,done:false,createdAt:Date.now()});
+    saveTodos();
+    return ctx.reply("已添加待办 "+text);
+  },
+  openTasks(ctx){
+    const lines=todosOf(ctx).filter(t=>!t.done).map(t=>(t.dueDate||"无日期")+" "+t.text);
+    return replyLong(ctx,"未完成事项\n"+(lines.join("\n")||"全部完成"));
+  },
+  cancelPending(ctx){ for(const map of [pendingCity,pendingDeal,pendingHist]) map.delete(histKey(ctx)); },
+});
+
+const backupOptions={
+  dataDir:DATA_DIR,root:process.env.BACKUP_DIR||path.join(DATA_DIR,"backups"),key:process.env.BACKUP_KEY,
+  days:Number(process.env.BACKUP_DAYS||7),includeFiles:process.env.BACKUP_FILES==="true",
+};
+let backingUp=false;
+async function backupNow(){
+  if(backingUp) return "已有备份正在执行。";
+  backingUp=true;
+  try {
+    const result=await createBackup(db,backupOptions);
+    return `备份完成且校验通过，${result.entries.length} 项\n${result.name}`;
+  } finally { backingUp=false; }
+}
+privateCommand("backup",async(ctx,arg)=>{
+  if(!isAdminPrivate(ctx)) return ctx.reply("仅管理员私聊可用。");
+  try {
+    if(arg==="now") return ctx.reply(await backupNow());
+    const last=listBackups(backupOptions.root)[0];
+    if(arg==="verify"&&last){
+      await verifyBackup(path.join(backupOptions.root,last.name),backupOptions.key);
+      return ctx.reply("最近备份校验通过 "+last.name);
+    }
+    return ctx.reply([`每日备份 ${process.env.BACKUP_ENABLED==="true"?"开启":"关闭"}，北京时间 03:00，保留 ${backupOptions.days} 天`,
+      `加密 ${backupOptions.key?"开":"关"}，备份云盘 ${backupOptions.includeFiles?"开":"关"}`,
+      last?"最近 "+last.name:"暂无备份","/backup now 创建，/backup verify 校验最近一次"].join("\n"));
+  } catch(e){bgError(e);return ctx.reply("备份或校验失败，请检查配置、磁盘和权限。");}
+});
+let retryBackupAt=0;
+async function backupTick(){
+  if(process.env.BACKUP_ENABLED!=="true" || bjParts().h<3 || Date.now()<retryBackupAt) return;
+  try{
+    if(listBackups(backupOptions.root).some(r=>bjParts(r.at).date===bjParts().date)) return;
+    await backupNow();
+  }catch(e){
+    retryBackupAt=Date.now()+3600000;
+    bgError(e);
+    await notifyAdmins("自动备份失败，请检查 /backup 和容器日志。一小时后重试。");
+  }
+}
+setInterval(onceAtATime(backupTick,bgError),300000);
+setTimeout(backupTick,30000);
+function maintenance(){
+  try { D.cleanup(db); saveSummaryMap(); } catch(e){bgError(e);}
+}
+setInterval(maintenance,3600000);
+maintenance();
+
 // 所有命令注册完毕后再接收普通文本，避免把命令和参数发给 AI。
 bot.on("message:text", (ctx) => {
   if (ctx.message.entities?.some((e) => e.type === "bot_command" && e.offset === 0)) return;
-  return enqueue(ctx.chat.id, () => handleText(ctx));
+  return handleText(ctx);
 });
 
 bot.catch((err) => {
   logErr("处理消息出错", err.error ?? err, secrets);
 });
 
-// 容器停止时优雅退出
-for (const signal of ["SIGTERM", "SIGINT"]) {
-  process.once(signal, () => {
-    console.log(`收到 ${signal}，正在停止机器人…`);
-    bot.stop();
+async function startPolling() {
+  await bot.init();
+  await bot.api.deleteWebhook();
+  const runner=run(bot,{sink:{concurrency:12},runner:{silent:true}});
+  for(const signal of ["SIGTERM","SIGINT"]) process.once(signal,async ()=>{
+    await runner.stop();
+    while(runner.size()) await new Promise(resolve=>setTimeout(resolve,100));
+    db.close();
+    process.exit(0);
+  });
+  console.log(`机器人 @${bot.botInfo.username} 已启动`);
+  const ready={deployment_id:process.env.DEPLOYMENT_ID??null,pid:process.pid,started_at:Date.now(),ok:true};
+  saveJsonFile(`${DATA_DIR}/deploy-ready.json`,ready);
+  await runner.task();
+}
+if(process.argv[1] && fs.realpathSync(process.argv[1])===import.meta.filename){
+  startPolling().catch(e=>{
+    logErr("启动失败",e,secrets);
+    process.exit(1);
   });
 }
-
-// 长轮询启动（token 无效时明确提示，不无限崩溃）
-bot.start({
-  onStart: (me) => {
-    console.log(`机器人 @${me.username} 已启动`);
-    // 就绪文件：部署脚本据此确认本次部署（禁止复用旧标记）
-    try {
-      const ready = { deployment_id: process.env.DEPLOYMENT_ID ?? null, pid: process.pid, started_at: Date.now(), ok: true };
-      const p = `${DATA_DIR}/deploy-ready.json`;
-      const tmp = `${p}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(ready));
-      fs.renameSync(tmp, p);
-    } catch (e) {
-      logErr("就绪文件写入失败", e);
-    }
-  },
-}).catch((e) => {
-  logErr("启动失败（请检查 BOT_TOKEN）", e, secrets);
-  process.exit(1);
-});
